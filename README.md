@@ -273,3 +273,5 @@ checkout-local `.devspace-dev/` directory so source builds and migrations do not
 modify your normal installation. Use `pnpm dev:reset` to discard that QA state
 and fork it again. See [Development and Manual QA](docs/development.md) for
 worktree switching, ChatGPT, and database-migration workflows.
+
+For a product-owned log file, set `DEVSPACE_LOG_FILE` to its path. Structured logs then use 4 MiB segments with a shared 32 MiB / 30-day budget, evicting old segments without a file-count cap. Without it, the invoking host owns stdout/stderr retention. Log maintenance runs on writes; no background timer is added.

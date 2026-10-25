@@ -81,6 +81,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     logging: {
       ...stored.logging,
       trustProxy: stored.server.trustProxy,
+      ...(env.DEVSPACE_LOG_FILE?.trim() ? { file: normalizePath(env.DEVSPACE_LOG_FILE) } : {}),
     },
     postPatchHook: env.DEVSPACE_POST_PATCH_HOOK?.trim() || undefined,
   };

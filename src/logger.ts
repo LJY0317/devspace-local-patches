@@ -1,6 +1,35 @@
 import type { Request } from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname } from "node:path";
+
+export const LOG_RETENTION = Object.freeze({fileBytes:4*1024*1024, totalBytes:32*1024*1024, ageMs:30*86400000});
+let lastLogMaintenance=0;
+/** Optional product-owned file sink; stdout remains owned by the calling host. */
+export function appendLogFile(file: string, line: string, now=Date.now()): void {
+  if(Buffer.byteLength(line)>LOG_RETENTION.fileBytes) return;
+  mkdirSync(dirname(file),{recursive:true,mode:0o700});
+  let rotated=false;
+  try {
+    const s=lstatSync(file);
+    if(!s.isFile()||s.isSymbolicLink())return;
+    if(s.size+Buffer.byteLength(line)>LOG_RETENTION.fileBytes){renameSync(file,`${file}.${now}-${randomUUID()}`);rotated=true;}
+  } catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
+  appendFileSync(file,line,{mode:0o600});
+  if(!rotated&&now-lastLogMaintenance<3600000)return;
+  lastLogMaintenance=now;
+  const name=basename(file), root=dirname(file);
+  const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  const pattern=new RegExp(`^${escaped}\\.[0-9]+-[a-f0-9-]+$`);
+  const files=readdirSync(root).filter(n=>pattern.test(n)).flatMap(n=>{
+    const path=`${root}/${n}`,s=lstatSync(path);
+    return s.isFile()&&!s.isSymbolicLink()?[{path,bytes:s.size,time:s.mtimeMs}]:[];
+  }).sort((a,b)=>b.time-a.time);
+  let bytes=lstatSync(file).size;
+  for(const old of files){if(now-old.time>LOG_RETENTION.ageMs||bytes+old.bytes>LOG_RETENTION.totalBytes)rmSync(old.path);else bytes+=old.bytes;}
+}
 
 export const DIAGNOSTIC_SCHEMA_REVISION = "2026-10-11-classified-failure-v2";
 
@@ -153,6 +182,7 @@ export interface LoggingConfig {
   toolCalls: boolean;
   shellCommands: boolean;
   trustProxy: boolean;
+  file?: string;
 }
 
 type LogFields = Record<string, unknown>;
@@ -187,6 +217,10 @@ export function logEvent(
   };
 
   const line = config.format === "pretty" ? formatPretty(entry) : JSON.stringify(entry);
+  if(config.file){
+    try { appendLogFile(config.file,line+"\n"); return; }
+    catch { /* Optional diagnostics never change the operation result. */ }
+  }
   if (level === "error") {
     console.error(line);
   } else if (level === "warn") {
