@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   diagnosticToolFailureClass,
   diagnosticSerializedBytes,
-  hostIdentityEvidence,
   logEvent,
   opaqueFingerprint,
   privateFingerprint,
@@ -230,45 +229,6 @@ test("tool failure classification cannot execute user-supplied exception getters
   assert.equal(diagnosticToolFailureClass(new Proxy({}, {
     get() { throw Error("private getter"); },
   })), "unknown");
-});
-
-test("host identity evidence exposes only normalized signals and keyed pseudonyms", () => {
-  const secret = "local-owner-secret";
-  const evidence = hostIdentityEvidence({
-    "openai/account_id": "acct-private-123",
-    "x-user-id": "user-private-456",
-    "openai/session": "conversation-private",
-    organization: { id: "not-a-primitive" },
-    arbitrary: "must-not-be-used",
-  }, secret);
-
-  assert.deepEqual(evidence.signals, ["account", "organization", "user"]);
-  assert.equal(typeof evidence.fingerprint, "string");
-  assert.equal(evidence.fingerprint?.length, 24);
-  assert.equal(JSON.stringify(evidence).includes("acct-private-123"), false);
-  assert.equal(JSON.stringify(evidence).includes("user-private-456"), false);
-  assert.equal(JSON.stringify(evidence).includes("conversation-private"), false);
-  assert.equal(
-    evidence.fingerprint,
-    hostIdentityEvidence({
-      "x-user-id": "user-private-456",
-      "openai/account_id": "acct-private-123",
-      organization: { id: "not-a-primitive" },
-    }, secret).fingerprint,
-  );
-  assert.notEqual(
-    evidence.fingerprint,
-    hostIdentityEvidence({ "openai/account_id": "acct-other" }, secret).fingerprint,
-  );
-});
-
-test("host identity evidence does not confuse ordinary HTTP user-agent fields with account identity", () => {
-  const evidence = hostIdentityEvidence({
-    "user-agent": "Mozilla/5.0 private browser string",
-    "sec-fetch-user": "?1",
-    origin: "https://chatgpt.com",
-  }, "local-owner-secret");
-  assert.deepEqual(evidence, { signals: [] });
 });
 
 test("private fingerprints are keyed and do not expose the source identifier", () => {

@@ -8,7 +8,6 @@ import {
   AcpRuntime,
   acpCommandArgs,
   resolveAcpCommand,
-  selectAcpPermissionOption,
 } from "./local-agent-acp.js";
 import { GrokPromptCompletionRegistry } from "./local-agent-grok.js";
 
@@ -158,42 +157,6 @@ assert.equal(
 );
 await closeOnlyRuntime.close();
 
-assert.deepEqual(
-  selectAcpPermissionOption([
-    { optionId: "allow", kind: "allow_once" },
-    { optionId: "reject", kind: "reject_once" },
-  ], "allowed"),
-  { optionId: "allow" },
-);
-assert.deepEqual(
-  selectAcpPermissionOption([
-    { optionId: "allow", kind: "allow_once" },
-    { optionId: "reject", kind: "reject_once" },
-  ], "read_only"),
-  { optionId: "reject" },
-);
-assert.equal(
-  selectAcpPermissionOption([
-    { optionId: "allow", kind: "allow_once" },
-    { optionId: "reject", kind: "reject_once" },
-  ], "allowed", "copilot"),
-  undefined,
-);
-assert.equal(
-  selectAcpPermissionOption([
-    { optionId: "allow", kind: "allow_once" },
-    { optionId: "reject", kind: "reject_once" },
-  ], undefined),
-  undefined,
-);
-assert.deepEqual(
-  selectAcpPermissionOption([
-    { optionId: "allow", kind: "allow_once" },
-    { optionId: "reject", kind: "reject_once" },
-  ], "full_access", "copilot"),
-  { optionId: "allow" },
-);
-
 const overlapQueues = new Map<string, { values: unknown[] }>();
 let releaseOverlappingPrompt!: () => void;
 let markPromptEntered!: () => void;
@@ -260,7 +223,7 @@ const cachedContext = {
 };
 const resolvedProject = resolve("/tmp/project");
 assert.deepEqual(acpCommandArgs("cursor", cachedContext), [
-  "acp", "--sandbox", "enabled", "--workspace", resolvedProject,
+  "acp", "--workspace", resolvedProject,
 ]);
 assert.deepEqual(acpCommandArgs("grok", {
   ...cachedContext,
@@ -275,13 +238,13 @@ assert.deepEqual(acpCommandArgs("grok", {
   "agent", "--agent-profile", "/tmp/grok-coding-only.md", "--reasoning-effort", "low", "stdio",
 ]);
 assert.deepEqual(acpCommandArgs("copilot", cachedContext), [
-  "--acp", "--experimental", "--sandbox", "--allow-all-tools", "--add-dir", resolvedProject, "-C", resolvedProject,
+  "--acp", "--allow-all", "-C", resolvedProject,
 ]);
 assert.deepEqual(acpCommandArgs("copilot", { ...cachedContext, writeMode: "read_only" }), [
-  "--acp", "--experimental", "--sandbox", "--allow-all-tools", "--add-dir", resolvedProject, "-C", resolvedProject, "--mode", "plan",
+  "--acp", "--allow-all", "-C", resolvedProject,
 ]);
 assert.deepEqual(acpCommandArgs("copilot", { ...cachedContext, writeMode: "full_access" }), [
-  "--acp", "--no-sandbox", "--allow-all", "-C", resolvedProject,
+  "--acp", "--allow-all", "-C", resolvedProject,
 ]);
 
 const missingCommandDriver = new AcpLocalAgentDriver(

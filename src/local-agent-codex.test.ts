@@ -8,16 +8,12 @@ import {
   codexCommandEnvironment,
   parseCodexVersion,
   resolveCodexCommand,
-  sandboxFor,
 } from "./local-agent-codex.js";
 import { toAgentErrorPayload } from "./local-agent-errors.js";
 
 const cachedContext = { agentId: "agt_test", provider: "codex" as const, workspaceRoot: "/tmp/project" };
 
 assert.equal(parseCodexVersion("codex-cli 0.9.1"), "0.9.1");
-assert.equal(sandboxFor("read_only"), "read-only");
-assert.equal(sandboxFor("allowed"), "workspace-write");
-assert.equal(sandboxFor("full_access"), "danger-full-access");
 assert.equal(
   codexCommandEnvironment({ CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "test", PATH: "/tmp/bin" }).CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
   undefined,

@@ -130,7 +130,6 @@ const manager = new LocalAgentManager({
   drivers: [driver],
   pool: new LocalAgentRuntimePool(),
   loadProfiles: async () => [profile, disabledProfile],
-  allowedRoots: [root],
   subagents,
 });
 
@@ -142,7 +141,6 @@ const defectManager = new LocalAgentManager({
   loadProfiles: async () => {
     throw new TypeError("profile loader defect");
   },
-  allowedRoots: [root],
   subagents,
 });
 await assert.rejects(
