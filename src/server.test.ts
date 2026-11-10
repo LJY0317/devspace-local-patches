@@ -50,6 +50,7 @@ test("model-facing instructions stay compact while preserving local batching gui
 
 test("host-facing command wording is neutral while capability annotations remain accurate", async (t) => {
   const codexContext = await fixture(t, { toolMode: "codex", uiEnabled: false });
+  assert.match(codexContext.client.getInstructions()?.slice(0, 512) ?? "", /Native models must use host Native work tools, not DevSpace/);
   const codexTools = await codexContext.client.listTools();
   const execCommand = codexTools.tools.find((tool) => tool.name === "exec_command");
   const continueProcess = codexTools.tools.find((tool) => tool.name === "write_stdin");
