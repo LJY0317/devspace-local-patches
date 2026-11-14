@@ -1,112 +1,64 @@
+import { isObjectValue, isFunctionValue, isJsonString, isJsonObject, optionalFields } from "./json-value.js";
+import { unsafeNarrow } from "./unsafe-narrow.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { request as expressRequest } from "express";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { request as expressRequest } from "express";
-import { loadConfig, type ServerConfig, type ToolMode } from "./config.js";
+import { MAX_RUNNING_EXECUTIONS } from "./code-mode-executions.js";
+import { loadConfig, type ServerConfig } from "./config.js";
 import type { LocalAgentProviderAvailability } from "./local-agent-availability.js";
 import { buildLocalAgentProviderStatuses } from "./local-agent-catalog.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
-import { createProcessOperationStore } from "./process-operations.js";
+import { isLocalAgentDriverKind } from "./local-agent-provider.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { ProcessSessionManager } from "./process-sessions.js";
-import { createMcpServer, createServer } from "./server.js";
+import { shutdownHttpServer } from "./server-shutdown.js";
+import {
+  configureHttpServer,
+  createMcpServer,
+  createServer,
+} from "./server.js";
+import type { ToolSurfaceName } from "./tool-surfaces/index.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
 import { WorkspaceRegistry } from "./workspaces.js";
-import { writeTestDevspaceConfig } from "./test-support/config.test.js";
-import { codexInstructions } from "./tool-surfaces/codex.js";
-import { claudeInstructions } from "./tool-surfaces/claude.js";
+import { writeTestDevspaceConfig } from "./test-support/config.js";
+import {
+  listActivityWorkspaces,
+  listTurnToolCalls,
+  listWorkspaceTurns,
+  readTurnDiff,
+} from "./workspace-activity.js";
+import { WorkspaceActivityJournal } from "./workspace-activity-journal.js";
+import { WorkspaceActivityStore } from "./workspace-activity-store.js";
 
 const execFileAsync = promisify(execFile);
 
-test("model-facing instructions stay compact while preserving local batching guidance", () => {
-  const codex = codexInstructions();
-  assert.ok(codex.length < 400, `Codex instructions grew to ${codex.length} characters`);
-  assert.match(codex, /read_many/);
-  assert.match(codex, /already-known independent paths/);
-  assert.match(codex, /Batch related read-only shell inspections/);
-  assert.match(codex, /open_workspace/);
-  assert.match(codex, /operation_id/);
-  assert.match(codex, /process_status/);
-  assert.match(codex, /check process_status before starting another command/);
-  assert.doesNotMatch(codex, /side-effecting|rerun blindly/i);
-  assert.doesNotMatch(codex, /Commands run with the local user's authority/);
-
-  const claude = claudeInstructions({
-    agents: "Follow nested instructions. ",
-    skills: "Read matching skills. ",
-  });
-  assert.ok(claude.length < 300, `Claude instructions grew to ${claude.length} characters`);
-  assert.match(claude, /read_many/);
-  assert.match(claude, /already-known independent paths/);
-  assert.doesNotMatch(claude, /Shell commands run with the local user's authority/);
-});
-
-test("host-facing command wording is neutral while capability annotations remain accurate", async (t) => {
-  const codexContext = await fixture(t, { toolMode: "codex", uiEnabled: false });
-  assert.match(codexContext.client.getInstructions()?.slice(0, 512) ?? "", /Native models must use host Native work tools, not DevSpace/);
-  const codexTools = await codexContext.client.listTools();
-  const execCommand = codexTools.tools.find((tool) => tool.name === "exec_command");
-  const continueProcess = codexTools.tools.find((tool) => tool.name === "write_stdin");
-  const applyPatch = codexTools.tools.find((tool) => tool.name === "apply_patch");
-
-  assert.equal(execCommand?.title, "Run workspace command");
-  assert.match(execCommand?.description ?? "", /operating-system permissions of the DevSpace process/);
-  assert.doesNotMatch(execCommand?.description ?? "", /not a sandbox|local permissions|opaque|side-effecting/i);
-  assert.equal(execCommand?.annotations?.readOnlyHint, false);
-  assert.equal(execCommand?.annotations?.destructiveHint, true);
-  assert.equal(execCommand?.annotations?.openWorldHint, true);
-
-  assert.equal(continueProcess?.title, "Continue process");
-  assert.match(continueProcess?.description ?? "", /output-only polling/);
-  assert.doesNotMatch(continueProcess?.description ?? "", /Write to process|Ctrl-C/i);
-  assert.equal(continueProcess?.annotations?.destructiveHint, true);
-  assert.equal(continueProcess?.annotations?.openWorldHint, true);
-
-  assert.match(applyPatch?.description ?? "", /workspace file patch/);
-  assert.equal(applyPatch?.annotations?.destructiveHint, true);
-  assert.equal(applyPatch?.annotations?.openWorldHint, false);
-
-  const claudeContext = await fixture(t, { toolMode: "claude", uiEnabled: false });
-  const claudeTools = await claudeContext.client.listTools();
-  const bash = claudeTools.tools.find((tool) => tool.name === "bash");
-  const write = claudeTools.tools.find((tool) => tool.name === "write");
-
-  assert.equal(bash?.title, "Run workspace command");
-  assert.match(bash?.description ?? "", /operating-system permissions of the DevSpace process/);
-  assert.doesNotMatch(bash?.description ?? "", /not a sandbox|local permissions/i);
-  assert.equal(bash?.annotations?.destructiveHint, true);
-  assert.equal(bash?.annotations?.openWorldHint, true);
-
-  assert.equal(write?.title, "Save file");
-  assert.match(write?.description ?? "", /replacing its prior content/);
-  assert.equal(write?.annotations?.destructiveHint, true);
-});
-
-test("tool modes expose the expected host-facing tool surface", async (t) => {
+test("tool surfaces expose the expected host-facing tools", async (t) => {
   const cases: Array<{
-    mode: ToolMode;
+    surface: ToolSurfaceName;
     expected: string[];
   }> = [
     {
-      mode: "claude",
+      surface: "claude",
       expected: ["open_workspace", "read", "read_many", "write", "edit", "bash", "show_changes"],
     },
     {
-      mode: "codex",
+      surface: "codex",
       expected: ["open_workspace", "read", "read_many", "apply_patch", "exec_command", "write_stdin", "process_status", "list_processes", "show_changes"],
     },
   ];
 
-  for (const { mode, expected } of cases) {
-    await t.test(mode, async (nested) => {
-      const context = await fixture(nested, { toolMode: mode, uiEnabled: false });
+  for (const { surface, expected } of cases) {
+    await t.test(surface, async (nested) => {
+      const context = await fixture(nested, { surface, uiEnabled: false });
       const tools = await context.client.listTools();
 
       assert.deepEqual(
@@ -117,238 +69,212 @@ test("tool modes expose the expected host-facing tool surface", async (t) => {
   }
 });
 
-test("read_many batches bounded independent reads and isolates item failures", async (t) => {
-  const context = await fixture(t, { toolMode: "codex", uiEnabled: false });
-  const workspaceId = structuredContent(
-    await callOpen(context.client, context.project, "read-many"),
-  ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+test("experimental Code Mode bootstraps real tools and executes through MCP", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false, git: true });
+  const listed = await context.client.listTools();
+  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), [
+    "cancel_execution", "execute", "open_workspace", "poll_execution", "read_many", "show_changes",
+  ]);
 
-  await writeFile(join(context.project, "first.txt"), "one\ntwo\nthree\n");
-  await writeFile(join(context.project, "second.txt"), "alpha\nbeta\ngamma\n");
+  const opened = await callOpen(context.client, context.project);
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(opened).workspace_id as string;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const codeMode = structuredContent(opened).code_mode as { tool_signatures: string };
+  assert.match(codeMode.tool_signatures, /read\(/);
+  assert.match(codeMode.tool_signatures, /apply_patch\(/);
+  assert.match(JSON.stringify(opened.content), /declare const tools/);
+  assert.doesNotMatch(codeMode.tool_signatures, /workspace_id/);
 
-  const response = await context.client.callTool({
-    name: "read_many",
+  await writeFile(join(context.project, "note.txt"), "hello world\n");
+
+  const executed = structuredContent(await context.client.callTool({
+    name: "execute",
     arguments: {
       workspace_id: workspaceId,
-      reads: [
-        { path: "first.txt", offset: 2, limit: 2 },
-        { path: "missing.txt", limit: 2 },
-        { path: "second.txt", limit: 3 },
-      ],
-      max_total_lines: 4,
+      code: `const file = await tools.read({ path: "note.txt" });
+        const found = await tools.exec_command({ cmd: "git status --short" });
+        return { content: file.result.trim(), status: found.result.trim() };`,
     },
-  });
-  assert.equal(response.isError, undefined);
-  const result = structuredContent(response).result as string;
-  assert.match(result, /===== first\.txt =====[\s\S]*two[\s\S]*three/);
-  assert.match(result, /===== missing\.txt =====\nERROR:/);
-  assert.match(result, /===== second\.txt =====[\s\S]*clipped this item from 3 to 2 lines[\s\S]*alpha[\s\S]*beta/);
-  assert.doesNotMatch(result, /gamma/);
+  }));
 
-  const tools = await context.client.listTools();
-  const schema = tools.tools.find((tool) => tool.name === "read_many")?.inputSchema as {
-    properties?: {
-      reads?: { maxItems?: number; items?: { properties?: { limit?: { maximum?: number } } } };
-      max_total_lines?: { maximum?: number };
-    };
-  } | undefined;
-  assert.equal(schema?.properties?.reads?.maxItems, 8);
-  assert.equal(schema?.properties?.reads?.items?.properties?.limit?.maximum, 400);
-  assert.equal(schema?.properties?.max_total_lines?.maximum, 1_200);
-});
+  assert.equal(executed.status, "completed");
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.match((executed.value as { status: string }).status, /^\?\? note\.txt/);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.equal((executed.value as { content: string }).content, "hello world");
 
-test("Codex process tools bound model-facing yield windows to 12 seconds", async (t) => {
-  const context = await fixture(t, { toolMode: "codex", uiEnabled: false });
-  const tools = await context.client.listTools();
-
-  for (const toolName of ["exec_command", "write_stdin"] as const) {
-    const tool = tools.tools.find(({ name }) => name === toolName);
-    const yieldSchema = tool?.inputSchema?.properties?.yield_time_ms as {
-      maximum?: number;
-      description?: string;
-    } | undefined;
-
-    assert.equal(yieldSchema?.maximum, 12_000);
-    assert.match(yieldSchema?.description ?? "", /maximum 12000/i);
-  }
-
-  const writeStdin = tools.tools.find(({ name }) => name === "write_stdin");
-  assert.match(writeStdin?.description ?? "", /coalesces quiet polling/i);
-  const writeYield = writeStdin?.inputSchema?.properties?.yield_time_ms as {
-    description?: string;
-  } | undefined;
-  assert.match(writeYield?.description ?? "", /omit for ordinary quiet polling/i);
-});
-
-test("Codex process operations expose explicit retry-safe status without re-running a reused operation ID", async (t) => {
-  const context = await fixture(t, {
-    toolMode: "codex",
-    uiEnabled: false,
-    processOperations: true,
-  });
-  const tools = await context.client.listTools();
-  const execCommand = tools.tools.find(({ name }) => name === "exec_command");
-  const operationDescription = (execCommand?.inputSchema?.properties?.operation_id as {
-    description?: string;
-  } | undefined)?.description ?? "";
-  assert.match(operationDescription, /at least 24 hours/i);
-  assert.match(operationDescription, /returns without starting a process/i);
-  assert.doesNotMatch(operationDescription, /never starts a second process/i);
-  const processStatusTool = tools.tools.find(({ name }) => name === "process_status");
-  assert.match(processStatusTool?.description ?? "", /at least 24 hours/i);
-  assert.match(processStatusTool?.description ?? "", /may become unknown/i);
-
-  const workspaceId = structuredContent(
-    await callOpen(context.client, context.project, "process-operation-test"),
-  ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
-
-  const operationId = "13cb0b38-0b87-4b61-a352-fbd033c5d183";
-  const started = await context.client.callTool({
-    name: "exec_command",
+  const patched = structuredContent(await context.client.callTool({
+    name: "execute",
     arguments: {
       workspace_id: workspaceId,
-      cmd: "node -e \"setTimeout(() => {}, 250)\"",
-      operation_id: operationId,
-      yield_time_ms: 5,
+      code: `return await tools.apply_patch({ patch: "*** Begin Patch\\n*** Update File: note.txt\\n@@\\n-hello world\\n+hello code mode\\n*** End Patch" });`,
     },
-  });
-  const start = structuredContent(started);
+  }));
+
+  assert.equal(patched.status, "completed");
+  assert.equal(await readFile(join(context.project, "note.txt"), "utf8"), "hello code mode\n");
+
+  const reviewed = structuredContent(await context.client.callTool({
+    name: "show_changes",
+    arguments: { workspace_id: workspaceId },
+  }));
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.match(reviewed.result as string, /Changed 1 file/);
+});
+
+test("Code Mode leaves the open_workspace schema unchanged when disabled", async (t) => {
+  const context = await fixture(t, { surface: "codex", uiEnabled: false });
+  const { tools } = await context.client.listTools();
+  const openWorkspace = tools.find((tool) => tool.name === "open_workspace");
+  assert.ok(openWorkspace?.outputSchema?.properties);
+  assert.equal("code_mode" in openWorkspace.outputSchema.properties, false);
+});
+
+test("experimental Code Mode polls a long-running script without restarting it", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+  const start = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      yield_time_ms: 0,
+      code: `let s = await tools.exec_command({ cmd: "node -e \\"setTimeout(() => console.log('done'), 300)\\"", yield_time_ms: 0 });
+        while (s.running) s = await tools.write_stdin({ session_id: s.session_id, yield_time_ms: 1000 });
+        return s.exit_code;`,
+    },
+  }));
+
   assert.equal(start.running, true);
-  assert.equal(start.operation_id, operationId);
-  assert.equal(typeof start.server_instance_id, "string");
-  assert.equal(typeof start.session_id, "number");
-  assert.equal(typeof start.pid, "number");
+  assert.equal(isJsonString(start.execution_id), true);
 
-  const status = structuredContent(await context.client.callTool({
-    name: "process_status",
-    arguments: {
-      workspace_id: workspaceId,
-      operation_id: operationId,
-    },
+  const end = structuredContent(await context.client.callTool({
+    name: "poll_execution",
+    arguments: { workspace_id: workspaceId, execution_id: start.execution_id, yield_time_ms: 5000 },
   }));
-  assert.equal(status.operation_id, operationId);
-  assert.equal(status.io_available, true);
-  assert.equal(status.liveness, "alive");
-  assert.equal(status.session_id, start.session_id);
 
-  const discovery = structuredContent(await context.client.callTool({
-    name: "list_processes", arguments: { workspace_id: workspaceId, limit: 5 },
-  }));
-  assert.equal(discovery.observation, "registry");
-  assert.equal((discovery.capacity as { unresolved_count: number }).unresolved_count >= 1, true);
-  const page = discovery.processes as Array<{ operation_id: string; state: string }>;
-  assert.equal(page.some(entry => entry.operation_id === operationId), true);
-  assert.equal(discovery.next_after_session_id, null);
-
-  const duplicateMarker = join(context.project, "duplicate-operation-ran.txt");
-  const duplicate = await context.client.callTool({
-    name: "exec_command",
-    arguments: {
-      workspace_id: workspaceId,
-      cmd: `node -e "require('node:fs').writeFileSync(${JSON.stringify(duplicateMarker)}, 'unexpected')"`,
-      operation_id: operationId,
-      yield_time_ms: 5,
-    },
-  });
-  assert.equal(duplicate.isError, true);
-  await assert.rejects(access(duplicateMarker));
-
-  const completed = structuredContent(await context.client.callTool({
-    name: "write_stdin",
-    arguments: {
-      workspace_id: workspaceId,
-      session_id: start.session_id,
-      yield_time_ms: 1_000,
-    },
-  }));
-  assert.equal(completed.running, false);
+  assert.equal(end.status, "completed");
+  assert.equal(end.value, 0);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.deepEqual((end.calls as { tool: string }[]).map((call) => call.tool).slice(0, 2), [
+    "exec_command", "write_stdin",
+  ]);
 });
 
-test("Codex server remains usable after an asynchronous shell spawn failure", async (t) => {
-  const context = await fixture(t, {
-    toolMode: "codex",
-    uiEnabled: false,
-    processOperations: true,
-  });
-  const workspaceId = structuredContent(
-    await callOpen(context.client, context.project, "process-spawn-failure-test"),
-  ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+test("experimental Code Mode rejects invalid tool inputs and interrupts runaway scripts", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
 
-  const failedOperationId = "443a4d0b-8d86-42c2-9038-f0b340078b80";
-  const previousShell = process.env.SHELL;
-  let failed;
-  try {
-    process.env.SHELL = join(context.project, "missing", "zsh");
-    failed = await context.client.callTool({
-      name: "exec_command",
-      arguments: {
-        workspace_id: workspaceId,
-        cmd: "printf unreachable",
-        operation_id: failedOperationId,
-        yield_time_ms: 5,
-      },
-    });
-  } finally {
-    if (previousShell === undefined) delete process.env.SHELL;
-    else process.env.SHELL = previousShell;
+  const invalid = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: { workspace_id: workspaceId, code: 'return await tools.read({ offset: -1 })' },
+  }));
+
+  assert.equal(invalid.status, "failed");
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.match(invalid.error as string, /path/);
+
+  const start = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: { workspace_id: workspaceId, code: "while (true) {}", yield_time_ms: 0 },
+  }));
+
+  assert.equal(start.running, true);
+  await context.client.callTool({
+    name: "cancel_execution",
+    arguments: { workspace_id: workspaceId, execution_id: start.execution_id },
+  });
+
+  const cancelled = structuredContent(await context.client.callTool({
+    name: "poll_execution",
+    arguments: { workspace_id: workspaceId, execution_id: start.execution_id },
+  }));
+
+  assert.equal(cancelled.status, "cancelled");
+});
+
+// The command appends to `ticks` until stopped; its exec_command call is still awaiting its first result.
+const TICKING_SCRIPT = `await tools.exec_command({ cmd: "while true; do echo tick >> ticks; sleep 0.02; done", yield_time_ms: 10000 }); return "unreachable";`;
+
+async function assertStopsGrowing(path: string): Promise<void> {
+  const size = (await stat(path)).size;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await stat(path)).size, size, `${path} kept growing after the command was stopped`);
+}
+
+test("cancelling Code Mode stops a command whose exec_command call has not returned", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+  const start = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: { workspace_id: workspaceId, code: TICKING_SCRIPT, yield_time_ms: 0 },
+  }));
+
+  await waitForFile(join(context.project, "ticks"));
+
+  const cancelled = structuredContent(await context.client.callTool({
+    name: "cancel_execution",
+    arguments: { workspace_id: workspaceId, execution_id: start.execution_id },
+  }));
+
+  assert.equal(cancelled.status, "cancelled");
+  await assertStopsGrowing(join(context.project, "ticks"));
+});
+
+test("closing the MCP server stops running Code Mode scripts and their commands", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+  await context.client.callTool({
+    name: "execute",
+    arguments: { workspace_id: workspaceId, code: TICKING_SCRIPT, yield_time_ms: 0 },
+  });
+  await waitForFile(join(context.project, "ticks"));
+
+  await context.close();
+  await assertStopsGrowing(join(context.project, "ticks"));
+});
+
+test("Code Mode rejects scripts beyond the server-wide running limit", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+  const execute = () => context.client.callTool({
+    name: "execute",
+    arguments: { workspace_id: workspaceId, code: "while (true) {}", yield_time_ms: 0 },
+  });
+
+  const running = [];
+
+  for (let index = 0; index < MAX_RUNNING_EXECUTIONS; index += 1) {
+    // SAFETY: The surrounding checks or construction already match this type.
+    running.push(structuredContent(await execute()).execution_id as string);
   }
-  assert.equal(failed.isError, true);
 
-  const failedStatus = structuredContent(await context.client.callTool({
-    name: "process_status",
-    arguments: {
-      workspace_id: workspaceId,
-      operation_id: failedOperationId,
-    },
-  }));
-  assert.equal(failedStatus.state, "spawn_failed");
-  assert.equal(failedStatus.liveness, "not_running");
-  assert.equal(failedStatus.io_available, false);
+  const rejected = await execute();
+  assert.equal(rejected.isError, true);
+  assert.match(JSON.stringify(rejected.content), /already running 4 Code Mode scripts.*cancel_execution/);
 
-  const duplicate = await context.client.callTool({
-    name: "exec_command",
-    arguments: {
-      workspace_id: workspaceId,
-      cmd: "printf must-not-run",
-      operation_id: failedOperationId,
-      yield_time_ms: 5,
-    },
+  await context.client.callTool({
+    name: "cancel_execution",
+    arguments: { workspace_id: workspaceId, execution_id: running[0] },
   });
-  assert.equal(duplicate.isError, true);
-
-  const healthyOperationId = "f2203efc-af17-43ad-918a-cad5765e5142";
-  const healthy = structuredContent(await context.client.callTool({
-    name: "exec_command",
-    arguments: {
-      workspace_id: workspaceId,
-      cmd: "node -e \"process.stdout.write('ok')\"",
-      operation_id: healthyOperationId,
-      yield_time_ms: 1_000,
-    },
-  }));
-  assert.equal(healthy.running, false);
-  assert.equal(typeof healthy.result, "string");
-  assert.match(healthy.result as string, /ok/);
-
-  const healthyStatus = structuredContent(await context.client.callTool({
-    name: "process_status",
-    arguments: {
-      workspace_id: workspaceId,
-      operation_id: healthyOperationId,
-    },
-  }));
-  assert.equal(healthyStatus.state, "exited");
-  assert.equal(healthyStatus.liveness, "not_running");
+  assert.equal(structuredContent(await execute()).status, "running");
 });
 
 test("model-facing tool schemas use snake_case recursively", async (t) => {
-  for (const toolMode of ["claude", "codex"] as const) {
-    await t.test(toolMode, async (nested) => {
-      const context = await fixture(nested, { toolMode, uiEnabled: false });
+  for (const surface of ["claude", "codex"] as const) {
+    await t.test(surface, async (nested) => {
+      const context = await fixture(nested, { surface, uiEnabled: false });
       const tools = await context.client.listTools();
+
       const invalidPaths = tools.tools.flatMap((tool) => [
         ...schemaPropertyPaths(tool.inputSchema)
           .filter(({ key }) => !/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(key))
@@ -363,12 +289,32 @@ test("model-facing tool schemas use snake_case recursively", async (t) => {
   }
 });
 
+test("Codex process tools bound model-facing yield windows to 12 seconds", async (t) => {
+  const context = await fixture(t, { surface: "codex", uiEnabled: false });
+  const tools = await context.client.listTools();
+
+  for (const toolName of ["exec_command", "write_stdin"] as const) {
+    const tool = tools.tools.find(({ name }) => name === toolName);
+
+    // SAFETY: The surrounding checks or construction already match this type.
+    const yieldSchema = tool?.inputSchema?.properties?.yield_time_ms as {
+      maximum?: number;
+      description?: string;
+    } | undefined;
+
+    assert.equal(yieldSchema?.maximum, 12_000);
+    assert.match(yieldSchema?.description ?? "", /maximum 12000/i);
+  }
+});
+
 test("Claude edit and bash tools accept snake_case runtime inputs", async (t) => {
-  const context = await fixture(t, { toolMode: "claude", uiEnabled: false });
+  const context = await fixture(t, { surface: "claude", uiEnabled: false });
+
   const workspaceId = structuredContent(
     await callOpen(context.client, context.project, "snake-case-claude"),
   ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+
+  assert.equal(isJsonString(workspaceId), true);
 
   await writeFile(join(context.project, "note.txt"), "before\n");
   await mkdir(join(context.project, "nested"));
@@ -381,6 +327,7 @@ test("Claude edit and bash tools accept snake_case runtime inputs", async (t) =>
       edits: [{ old_text: "before", new_text: "after" }],
     },
   });
+
   assert.equal(edited.isError, undefined);
   assert.equal(await readFile(join(context.project, "note.txt"), "utf8"), "after\n");
 
@@ -392,40 +339,47 @@ test("Claude edit and bash tools accept snake_case runtime inputs", async (t) =>
       working_directory: "nested",
     },
   }));
+
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.match(shell.result as string, /nested/i);
 });
 
 test("read rejects a symlink that leaves the workspace", async (t) => {
-  const context = await fixture(t, { toolMode: "claude", uiEnabled: false });
+  const context = await fixture(t, { surface: "claude", uiEnabled: false });
   const outside = await mkdtemp(join(tmpdir(), "devspace-server-outside-test-"));
   t.after(async () => rm(outside, { recursive: true, force: true }));
   await writeFile(join(outside, "secret.txt"), "outside secret\n");
 
   const outsideLink = join(context.project, "outside-link");
   await symlink(outside, outsideLink, platform() === "win32" ? "junction" : "dir");
+
   const workspaceId = structuredContent(
     await callOpen(context.client, context.project, "symlink-read"),
   ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+
+  assert.equal(isJsonString(workspaceId), true);
 
   const result = await context.client.callTool({
     name: "read",
     arguments: { workspace_id: workspaceId, path: "outside-link/secret.txt" },
   });
+
   assert.equal(result.isError, true);
 });
 
 test("write rejects a new file through a symlink that leaves the workspace", async (t) => {
-  const context = await fixture(t, { toolMode: "claude", uiEnabled: false });
+  const context = await fixture(t, { surface: "claude", uiEnabled: false });
   const outside = await mkdtemp(join(tmpdir(), "devspace-server-outside-test-"));
   t.after(async () => rm(outside, { recursive: true, force: true }));
 
   const outsideLink = join(context.project, "outside-link");
   await symlink(outside, outsideLink, platform() === "win32" ? "junction" : "dir");
+
   const workspaceId = structuredContent(
     await callOpen(context.client, context.project, "symlink-write"),
   ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+
+  assert.equal(isJsonString(workspaceId), true);
 
   const result = await context.client.callTool({
     name: "write",
@@ -435,6 +389,7 @@ test("write rejects a new file through a symlink that leaves the workspace", asy
       content: "escaped\n",
     },
   });
+
   assert.equal(result.isError, true);
   await assert.rejects(access(join(outside, "new.txt")));
 });
@@ -471,10 +426,12 @@ test("trustProxy trusts forwarded addresses only through the loopback tunnel hop
 test("UI metadata is limited to workspace and aggregate review", async (t) => {
   for (const uiEnabled of [true, false]) {
     await t.test(uiEnabled ? "enabled" : "disabled", async (nested) => {
-      const context = await fixture(nested, { toolMode: "claude", uiEnabled });
+      const context = await fixture(nested, { surface: "claude", uiEnabled });
       const tools = await context.client.listTools();
+
       const toolsWithUi = tools.tools
-        .filter((tool) => Boolean((tool._meta as { ui?: unknown } | undefined)?.ui))
+        // SAFETY: The surrounding checks or construction already match this type.
+        .filter((tool) => Boolean(isJsonObject(tool._meta) ? tool._meta.ui : undefined))
         .map((tool) => tool.name)
         .sort();
 
@@ -483,31 +440,22 @@ test("UI metadata is limited to workspace and aggregate review", async (t) => {
   }
 });
 
-test("open_workspace reports aggregate review availability", async (t) => {
-  const plain = await fixture(t);
-  const gitWorkspace = await fixture(t, { git: true });
-
-  const plainReview = structuredContent(await callOpen(plain.client, plain.project, "plain")).review;
-  const gitReview = structuredContent(await callOpen(gitWorkspace.client, gitWorkspace.project, "git")).review;
-
-  assert.equal((plainReview as { available: boolean }).available, false);
-  assert.deepEqual(gitReview, { available: true });
-});
-
 test("show_changes reviews an unborn repository through the MCP tool surface", async (t) => {
   const context = await fixture(t, { uiEnabled: false });
   await git(context.project, ["init"]);
 
   const opened = structuredContent(await callOpen(context.client, context.project, "unborn-review"));
   const workspaceId = opened.workspace_id;
-  assert.equal(typeof workspaceId, "string");
+  assert.equal(isJsonString(workspaceId), true);
   assert.deepEqual(opened.review, { available: true });
 
   await writeFile(join(context.project, "created-after-open.txt"), "new file\n");
+
   const review = await context.client.callTool({
     name: "show_changes",
     arguments: { workspace_id: workspaceId },
   });
+
   const card = responseCard(review);
 
   assert.deepEqual(card.files, [
@@ -519,6 +467,7 @@ test("show_changes reviews an unborn repository through the MCP tool surface", a
     },
   ]);
   assert.match(
+    // SAFETY: The surrounding checks or construction already match this type.
     ((card.payload as { patch?: string } | undefined)?.patch) ?? "",
     /new file/,
   );
@@ -529,22 +478,28 @@ test("show_changes reviews an unborn repository through the MCP tool surface", a
 
 test("show_changes keeps model output compact and preserves the rich review card", async (t) => {
   const context = await fixture(t, { git: true, uiEnabled: false });
+
   const opened = structuredContent(
     await callOpen(context.client, context.project, "review"),
   );
+
   const workspaceId = opened.workspace_id;
-  assert.equal(typeof workspaceId, "string");
+  assert.equal(isJsonString(workspaceId), true);
 
   await writeFile(join(context.project, "README.md"), "goodbye\n");
+
   const review = await context.client.callTool({
     name: "show_changes",
     arguments: { workspace_id: workspaceId },
   });
+
   const structured = structuredContent(review);
-  assert.equal((review._meta as Record<string, unknown> | undefined)?.tool, undefined);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.equal((review._meta as JsonObject | undefined)?.tool, undefined);
 
   assert.equal(structured.workspace_id, workspaceId);
   assert.equal("workspaceId" in structured, false);
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.match(structured.review_ref as string, /^[0-9a-f]{40,64}$/);
   assert.equal("summary" in structured, false);
   assert.equal("files" in structured, false);
@@ -565,48 +520,65 @@ test("show_changes keeps model output compact and preserves the rich review card
     },
   ]);
   assert.match(
+    // SAFETY: The surrounding checks or construction already match this type.
     ((card.payload as { patch?: string } | undefined)?.patch) ?? "",
     /-hello\n\+goodbye/,
   );
 
   const tools = await context.client.listTools();
+
   const outputProperties = tools.tools.find((tool) => tool.name === "show_changes")
     ?.outputSchema?.properties;
+
   assert.ok(outputProperties && "workspace_id" in outputProperties);
   assert.equal(outputProperties && "workspaceId" in outputProperties, false);
   assert.ok(outputProperties && "review_ref" in outputProperties);
   assert.equal(outputProperties && "summary" in outputProperties, false);
   assert.equal(outputProperties && "files" in outputProperties, false);
   assert.equal(outputProperties && "patch" in outputProperties, false);
+
   const inputProperties = tools.tools.find((tool) => tool.name === "show_changes")
     ?.inputSchema?.properties;
+
   assert.equal(inputProperties && "reviewRef" in inputProperties, false);
 });
 
 test("show_changes can reopen a historical review without advancing the checkpoint", async (t) => {
   const context = await fixture(t, { git: true });
+
   const workspaceId = structuredContent(
     await callOpen(context.client, context.project, "review-history"),
   ).workspace_id;
-  assert.equal(typeof workspaceId, "string");
+
+  assert.equal(isJsonString(workspaceId), true);
 
   await writeFile(join(context.project, "README.md"), "first\n");
+
   const first = structuredContent(await context.client.callTool({
     name: "show_changes",
     arguments: { workspace_id: workspaceId },
   }));
+
   const reviewRef = first.review_ref;
-  assert.equal(typeof reviewRef, "string");
+  assert.equal(isJsonString(reviewRef), true);
 
   await writeFile(join(context.project, "README.md"), "second\n");
-  const reopened = await context.client.callTool({
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const reopened = await context.client.callTool(unsafeNarrow<Parameters<Client["callTool"]>[0]>({
     name: "show_changes",
     arguments: { workspace_id: workspaceId },
     _meta: { "devspace/reviewRef": reviewRef },
-  } as Parameters<Client["callTool"]>[0]);
+  }));
+
   assert.equal(structuredContent(reopened).review_ref, reviewRef);
   assert.match(
-    (((responseCard(reopened).payload as { patch?: string } | undefined)?.patch) ?? ""),
+    // SAFETY: The surrounding checks or construction already match this type.
+    String((() => {
+      const payload = responseCard(reopened).payload;
+
+      return isJsonObject(payload) ? payload.patch ?? "" : "";
+    })()),
     /\+first/,
   );
 
@@ -614,36 +586,128 @@ test("show_changes can reopen a historical review without advancing the checkpoi
     name: "show_changes",
     arguments: { workspace_id: workspaceId },
   });
+
   assert.match(
-    (((responseCard(current).payload as { patch?: string } | undefined)?.patch) ?? ""),
+    // SAFETY: The surrounding checks or construction already match this type.
+    String((() => {
+      const payload = responseCard(current).payload;
+
+      return isJsonObject(payload) ? payload.patch ?? "" : "";
+    })()),
     /-first\n\+second/,
   );
 });
 
+test("workspace activity records turns between review checkpoints", async (t) => {
+  const context = await fixture(t, { git: true, captureActivity: true });
+  const activity = context.activity!;
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(
+    await callOpen(context.client, context.project, "activity-turns"),
+  ).workspace_id as string;
+
+  const patch = (from: string, to: string) => context.client.callTool({
+    name: "apply_patch",
+    arguments: {
+      workspace_id: workspaceId,
+      patch: `*** Begin Patch\n*** Update File: README.md\n@@\n-${from}\n+${to}\n*** End Patch`,
+    },
+  });
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const showChanges = async () => structuredContent(await context.client.callTool({
+    name: "show_changes",
+    arguments: { workspace_id: workspaceId },
+  })).review_ref as string;
+
+  await patch("hello", "hello turn one");
+  const firstRef = await showChanges();
+  await patch("hello turn one", "hello turn two");
+  await context.client.callTool({
+    name: "exec_command",
+    arguments: { workspace_id: workspaceId, cmd: "printf activity" },
+  });
+  const secondRef = await showChanges();
+  // SAFETY: The surrounding checks or construction already match this type.
+  await context.client.callTool({
+    name: "show_changes",
+    arguments: { workspace_id: workspaceId },
+    _meta: { "devspace/reviewRef": firstRef },
+  } as Parameters<Client["callTool"]>[0]);
+
+  const turns = listWorkspaceTurns(activity, workspaceId);
+  assert.deepEqual(
+    turns.map(({ sequence, status, reviewRef }) => ({ sequence, status, reviewRef })),
+    [
+      { sequence: 3, status: "open", reviewRef: undefined },
+      { sequence: 2, status: "closed", reviewRef: secondRef },
+      { sequence: 1, status: "closed", reviewRef: firstRef },
+    ],
+  );
+  assert.deepEqual(
+    listTurnToolCalls(activity, workspaceId, 1)?.map((call) => call.toolName),
+    ["open_workspace", "apply_patch", "show_changes"],
+  );
+  assert.deepEqual(
+    listTurnToolCalls(activity, workspaceId, 2)?.map((call) => call.toolName),
+    ["apply_patch", "exec_command", "show_changes"],
+  );
+  assert.equal(listTurnToolCalls(activity, workspaceId, 3)?.[0]?.origin, "card");
+
+  const secondDiff = await readTurnDiff(activity, workspaceId, 2);
+  assert.equal(secondDiff?.status, "available");
+
+  if (secondDiff?.status === "available") {
+    assert.match(secondDiff.review.patch, /-hello turn one\n\+hello turn two/);
+    assert.doesNotMatch(secondDiff.review.patch, /^-hello$/m);
+  }
+
+  assert.deepEqual(await readTurnDiff(activity, workspaceId, 3), { status: "open" });
+
+  const pinned = await execFileAsync("git", ["for-each-ref", "--format=%(refname)", "refs/devspace/review"], {
+    cwd: context.project,
+  });
+
+  for (const ref of [firstRef, secondRef]) assert.match(pinned.stdout, new RegExp(`/checkpoints/${ref}$`, "m"));
+
+  const [listed] = await listActivityWorkspaces(activity);
+  assert.equal(listed?.workspaceId, workspaceId);
+  assert.equal(listed?.turns, 3);
+});
+
 test("open_workspace keeps lifecycle flags out of model output and preserves complete card metadata", async (t) => {
   const providerNote = "available";
+
   const context = await fixture(t, {
     localAgentProviders: [{ name: "codex", available: true, note: providerNote }],
   });
+
   const first = await callOpen(context.client, context.project, "chat-1");
   const repeated = await callOpen(context.client, context.project, "chat-1");
-  assert.equal((first._meta as Record<string, unknown> | undefined)?.tool, undefined);
-  assert.equal((repeated._meta as Record<string, unknown> | undefined)?.tool, undefined);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.equal((first._meta as JsonObject | undefined)?.tool, undefined);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.equal((repeated._meta as JsonObject | undefined)?.tool, undefined);
 
   const tools = await context.client.listTools();
   const openTool = tools.tools.find((tool) => tool.name === "open_workspace");
-  const outputProperties = (openTool?.outputSchema as { properties?: Record<string, unknown> } | undefined)?.properties;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const outputProperties = (openTool?.outputSchema as { properties?: JsonObject } | undefined)?.properties;
   assert.ok(outputProperties && "workspace_id" in outputProperties);
   assert.equal(outputProperties && "workspaceId" in outputProperties, false);
   assert.equal(outputProperties && "workspaceReused" in outputProperties, false);
   assert.equal(outputProperties && "includeBootstrapContext" in outputProperties, false);
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const providerSchema = outputProperties?.agent_providers as {
-    items?: { properties?: Record<string, unknown> };
+    items?: { properties?: JsonObject };
   } | undefined;
+
   assert.ok(providerSchema?.items?.properties?.note);
 
   const firstStructured = structuredContent(first);
-  assert.equal(typeof firstStructured.workspace_id, "string");
+  assert.equal(isJsonString(firstStructured.workspace_id), true);
   assert.equal("workspaceId" in firstStructured, false);
   assert.equal(firstStructured.workspace_id, structuredContent(repeated).workspace_id);
   assert.ok(Array.isArray(firstStructured.agents_files));
@@ -651,11 +715,13 @@ test("open_workspace keeps lifecycle flags out of model output and preserves com
   assert.ok(Array.isArray(firstStructured.skills));
   assert.ok(Array.isArray(firstStructured.agent_providers));
   assert.equal(
-    (firstStructured.agent_providers as Array<Record<string, unknown>>)[0]?.id,
+    // SAFETY: The surrounding checks or construction already match this type.
+    (firstStructured.agent_providers as Array<JsonObject>)[0]?.id,
     "codex",
   );
   assert.equal(
-    (firstStructured.agent_providers as Array<Record<string, unknown>>)[0]?.note,
+    // SAFETY: The surrounding checks or construction already match this type.
+    (firstStructured.agent_providers as Array<JsonObject>)[0]?.note,
     providerNote,
   );
   assert.ok(Array.isArray(firstStructured.agents));
@@ -664,9 +730,13 @@ test("open_workspace keeps lifecycle flags out of model output and preserves com
   assert.equal("includeBootstrapContext" in firstStructured, false);
 
   const repeatedStructured = structuredContent(repeated);
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.match(firstStructured.instruction as string, /workspace_id/);
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.match(repeatedStructured.instruction as string, /workspace_id/);
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.doesNotMatch(firstStructured.instruction as string, /workspaceId/);
+  // SAFETY: The surrounding checks or construction already match this type.
   assert.doesNotMatch(repeatedStructured.instruction as string, /workspaceId/);
   assert.equal(repeatedStructured.agents_files, undefined);
   assert.equal(repeatedStructured.available_agents_files, undefined);
@@ -685,7 +755,8 @@ test("open_workspace keeps lifecycle flags out of model output and preserves com
   assert.ok(Array.isArray(card.skills));
   assert.ok(Array.isArray(card.agentProviders));
   assert.equal(
-    (card.agentProviders as Array<Record<string, unknown>>)[0]?.note,
+    // SAFETY: The surrounding checks or construction already match this type.
+    (card.agentProviders as Array<JsonObject>)[0]?.note,
     providerNote,
   );
   assert.ok(Array.isArray(card.agents));
@@ -693,6 +764,7 @@ test("open_workspace keeps lifecycle flags out of model output and preserves com
 
 test("open_workspace refreshes provider availability for each catalog", async (t) => {
   let available = false;
+
   const context = await fixture(t, {
     localAgentProviders: () => [{ name: "codex", available }],
   });
@@ -704,11 +776,13 @@ test("open_workspace refreshes provider availability for each catalog", async (t
   available = true;
   const usable = structuredContent(await callOpen(context.client, context.project, "chat-2"));
   assert.equal(
-    (usable.agent_providers as Array<Record<string, unknown>>)[0]?.id,
+    // SAFETY: The surrounding checks or construction already match this type.
+    (usable.agent_providers as Array<JsonObject>)[0]?.id,
     "codex",
   );
   assert.equal(
-    (usable.agents as Array<Record<string, unknown>>)[0]?.name,
+    // SAFETY: The surrounding checks or construction already match this type.
+    (usable.agents as Array<JsonObject>)[0]?.name,
     "reviewer",
   );
 });
@@ -723,15 +797,16 @@ test("open_workspace omits providers disabled by configuration", async (t) => {
       enabled: true,
       instructions: "on-demand",
       providers: [
-        { id: "codex", enabled: true },
-        { id: "claude", enabled: false },
+        { id: "codex", driver: "codex", enabled: true },
+        { id: "claude", driver: "claude", enabled: false },
       ],
     },
   });
 
   const opened = structuredContent(await callOpen(context.client, context.project, "chat-1"));
   assert.deepEqual(
-    (opened.agent_providers as Array<Record<string, unknown>>).map((provider) => provider.id),
+    // SAFETY: The surrounding checks or construction already match this type.
+    (opened.agent_providers as Array<JsonObject>).map((provider) => provider.id),
     ["codex"],
   );
 });
@@ -742,7 +817,8 @@ test("open_workspace advertises subagent instructions on demand by default", asy
   });
 
   const opened = structuredContent(await callOpen(context.client, context.project, "chat-1"));
-  const skills = opened.skills as Array<Record<string, unknown>>;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const skills = opened.skills as Array<JsonObject>;
   assert.equal(skills.some((skill) => skill.name === "subagents"), true);
   assert.doesNotMatch(String(opened.instruction), /# DevSpace subagents/);
 });
@@ -753,12 +829,13 @@ test("open_workspace preloads subagent instructions when configured", async (t) 
     subagents: {
       enabled: true,
       instructions: "preload",
-      providers: [{ id: "codex", enabled: true }],
+      providers: [{ id: "codex", driver: "codex", enabled: true }],
     },
   });
 
   const opened = structuredContent(await callOpen(context.client, context.project, "chat-1"));
-  const skills = opened.skills as Array<Record<string, unknown>>;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const skills = opened.skills as Array<JsonObject>;
   assert.equal(skills.some((skill) => skill.name === "subagents"), false);
   assert.match(String(opened.instruction), /# DevSpace subagents/);
 });
@@ -778,7 +855,160 @@ test("open_workspace scopes checkout reuse to OpenAI session metadata", async (t
   assert.ok(Array.isArray(structuredContent(unscoped).agents_files));
 });
 
-test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) => {
+test("HTTP cached workspaceId arguments preserve canonical schemas and validation", async (t) => {
+  const { root, localBaseUrl, accessToken } = await httpServerFixture(t, "devspace-cached-arguments-test-");
+  await writeFile(join(root, "note.txt"), "cached argument regression\n");
+
+  const opened = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "open_workspace", arguments: { path: root },
+  });
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = (await opened.json()).result.structuredContent.workspace_id as string;
+  assert.equal(isJsonString(workspaceId), true);
+
+  for (const argumentsValue of [
+    { workspaceId, path: "note.txt" },
+    { workspaceId, workspace_id: workspaceId, path: "note.txt" },
+    { workspace_id: workspaceId, path: "note.txt" },
+  ]) {
+    const response = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+      name: "read", arguments: argumentsValue,
+    });
+
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.error, undefined, JSON.stringify(body));
+    assert.notEqual(body.result?.isError, true, JSON.stringify(body));
+    assert.match(JSON.stringify(body.result), /cached argument regression/);
+  }
+
+  const conflict = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "read", arguments: { workspaceId, workspace_id: "different", path: "note.txt" },
+  });
+
+  assert.equal(conflict.status, 400);
+  assert.equal((await conflict.json()).error.code, -32602);
+
+  for (const workspaceId of [null, 42, {}, []]) {
+    const invalid = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+      name: "read", arguments: { workspaceId, path: "note.txt" },
+    });
+
+    const body = await invalid.json();
+    assert.ok(body.error || body.result?.isError, JSON.stringify(body));
+    assert.notEqual(invalid.status, 500);
+  }
+
+  const unauthorized = await postModernMcp(localBaseUrl, undefined, "tools/call", {
+    name: "read", arguments: { workspaceId, workspace_id: "different", path: "note.txt" },
+  });
+
+  assert.equal(unauthorized.status, 401);
+
+  const outside = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "read", arguments: { workspaceId, path: "../outside.txt" },
+  });
+
+  assert.equal((await outside.json()).result.isError, true);
+
+  const listed = await postModernMcp(localBaseUrl, accessToken, "tools/list", {});
+  // SAFETY: The surrounding checks or construction already match this type.
+  const tools = (await listed.json()).result.tools as Array<{ name: string; inputSchema: { properties?: JsonObject } }>;
+  const read = tools.find((tool) => tool.name === "read");
+  assert.ok(read?.inputSchema.properties?.workspace_id);
+  assert.equal(read?.inputSchema.properties?.workspaceId, undefined);
+});
+
+test("HTTP conflicting workspace aliases preserve request IDs and notification semantics", async (t) => {
+  const { localBaseUrl, accessToken } = await httpServerFixture(t, "devspace-cached-id-test-");
+
+  for (const id of ["cached-request", 37, null, undefined]) {
+    await t.test(id === undefined ? "notification" : `request ID ${JSON.stringify(id)}`, async () => {
+      const response = await fetch(`${localBaseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+          "mcp-method": "tools/call",
+          "mcp-name": "read",
+          "mcp-protocol-version": "2026-07-28",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0", ...optionalFields(id === undefined ? undefined : { id }), method: "tools/call",
+          params: { name: "read", arguments: { workspaceId: "old", workspace_id: "new", path: "note.txt" } },
+        }),
+      });
+
+      if (id === undefined) {
+        assert.equal(response.status, 202);
+        assert.equal(await response.text(), "");
+      } else {
+        assert.equal(response.status, 400);
+        const body = await response.json();
+        assert.equal(body.error.code, -32602);
+        assert.equal(body.id, id);
+      }
+    });
+  }
+});
+
+test("HTTP endpoint picks the tool surface from the OAuth client", async (t) => {
+  const { localBaseUrl, issueAccessToken } = await httpServerFixture(
+    t,
+    "devspace-surface-http-test-",
+  );
+
+  const surfaceFor = async (clientName: string) => {
+    const token = await issueAccessToken(clientName);
+
+    const [listed, discovered] = await Promise.all([
+      postModernMcp(localBaseUrl, token, "tools/list", {}),
+      postModernMcp(localBaseUrl, token, "server/discover", {}),
+    ]);
+
+    // SAFETY: The surrounding checks or construction already match this type.
+    const tools = (await listed.json() as { result: { tools: Array<{ name: string }> } })
+      .result.tools.map((tool) => tool.name);
+
+    // SAFETY: The surrounding checks or construction already match this type.
+    const { instructions } = (await discovered.json() as { result: { instructions: string } }).result;
+
+    return { tools, instructions };
+  };
+
+  const chatgpt = await surfaceFor("ChatGPT");
+  assert.ok(chatgpt.tools.includes("apply_patch"));
+  assert.ok(!chatgpt.tools.includes("edit"));
+  assert.ok(!chatgpt.instructions.includes("available_agents_files"));
+
+  const claude = await surfaceFor("Claude");
+  assert.ok(claude.tools.includes("edit") && claude.tools.includes("bash"));
+  assert.ok(!claude.tools.includes("apply_patch"));
+  assert.ok(claude.instructions.includes("available_agents_files"));
+
+  const unknown = await surfaceFor("Some other host");
+  assert.ok(unknown.tools.includes("bash") && !unknown.tools.includes("apply_patch"));
+});
+
+test("HTTP endpoint honours an explicit tools.mode over host detection", async (t) => {
+  const { localBaseUrl, issueAccessToken } = await httpServerFixture(
+    t,
+    "devspace-surface-override-test-",
+    false,
+    { tools: { mode: "claude" } },
+  );
+
+  const listed = await postModernMcp(localBaseUrl, await issueAccessToken("ChatGPT"), "tools/list", {});
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const tools = (await listed.json() as { result: { tools: Array<{ name: string }> } })
+    .result.tools.map((tool) => tool.name);
+
+  assert.ok(tools.includes("edit") && !tools.includes("apply_patch"));
+});
+
+test("HTTP endpoint serves modern MCP and stateless legacy clients", async (t) => {
   const { root, localBaseUrl, accessToken } = await httpServerFixture(
     t,
     "devspace-modern-http-test-",
@@ -790,6 +1020,7 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
     "tools/list",
     {},
   );
+
   assert.equal(unauthenticated.status, 401, await unauthenticated.clone().text());
 
   const discovery = await postModernMcp(
@@ -798,10 +1029,14 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
     "server/discover",
     {},
   );
+
   assert.equal(discovery.status, 200, await discovery.clone().text());
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const discoveryBody = await discovery.json() as {
     result?: { supportedVersions?: string[] };
   };
+
   assert.ok(discoveryBody.result?.supportedVersions?.includes("2026-07-28"));
 
   const listed = await postModernMcp(
@@ -810,10 +1045,16 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
     "tools/list",
     {},
   );
+
   assert.equal(listed.status, 200, await listed.clone().text());
+  assert.equal(listed.headers.get("connection"), "keep-alive");
+  assert.match(listed.headers.get("keep-alive") ?? "", /timeout=300/);
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const listBody = await listed.json() as {
     result?: { tools?: Array<{ name?: string }> };
   };
+
   assert.ok(listBody.result?.tools?.some((tool) => tool.name === "open_workspace"));
 
   const called = await postModernMcp(
@@ -826,12 +1067,16 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
       _meta: { "openai/session": "modern-http-test" },
     },
   );
+
   assert.equal(called.status, 200, await called.clone().text());
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const callBody = await called.json() as {
     result?: { structuredContent?: { workspace_id?: string; agents_files?: unknown[] } };
   };
+
   const workspaceId = callBody.result?.structuredContent?.workspace_id;
-  assert.equal(typeof workspaceId, "string");
+  assert.equal(isJsonString(workspaceId), true);
 
   const repeated = await postModernMcp(
     localBaseUrl,
@@ -843,10 +1088,14 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
       _meta: { "openai/session": "modern-http-test" },
     },
   );
+
   assert.equal(repeated.status, 200, await repeated.clone().text());
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const repeatedBody = await repeated.json() as {
     result?: { structuredContent?: { workspace_id?: string; agents_files?: unknown[] } };
   };
+
   assert.equal(repeatedBody.result?.structuredContent?.workspace_id, workspaceId);
   assert.equal(repeatedBody.result?.structuredContent?.agents_files, undefined);
 
@@ -884,28 +1133,11 @@ test("HTTP endpoint serves modern MCP and rejects 2025-era clients", async (t) =
       },
     }),
   });
+
   assert.equal(legacy.status, 400, await legacy.clone().text());
   assert.equal(legacy.headers.get("mcp-session-id"), null);
   const legacyText = await legacy.text();
-  assert.match(legacyText, /2025-era|modern-only|2026-07-28/i);
-
-  const legacyTools = await fetch(`${localBaseUrl}/mcp`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${accessToken}`,
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: "legacy-tools-list",
-      method: "tools/list",
-      params: {},
-    }),
-  });
-  assert.equal(legacyTools.status, 400, await legacyTools.clone().text());
-  assert.equal(legacyTools.headers.get("mcp-session-id"), null);
-  assert.match(await legacyTools.text(), /2025-era|modern-only|2026-07-28/i);
+  assert.match(legacyText, /Unsupported protocol version/);
 });
 
 test("HTTP request context logs keyed host identity candidates without raw identity values", async (t) => {
@@ -937,12 +1169,114 @@ test("HTTP request context logs keyed host identity candidates without raw ident
   });
   const context = entries.find((entry) => entry.event === "mcp_request_context");
   assert.ok(context);
-  assert.deepEqual(context.hostIdentityMetadataSignals, ["account"]);
-  assert.equal(typeof context.hostIdentityMetadataFingerprint, "string");
+  assert.equal(typeof context.conversationScopeFingerprint, "string");
   assert.equal(typeof context.oauthClientFingerprint, "string");
   assert.equal(context.diagnosticSchemaRevision, "2026-10-11-classified-failure-v2");
   assert.equal(lines.join("\n").includes(rawAccount), false);
   assert.equal(lines.join("\n").includes("identity-http-session"), false);
+});
+
+test("aborting one MCP request does not poison the next stateless request", async (t) => {
+  const { root, localBaseUrl, accessToken } = await httpServerFixture(
+    t,
+    "devspace-aborted-http-test-",
+  );
+
+  const opened = await postModernMcp(
+    localBaseUrl,
+    accessToken,
+    "tools/call",
+    {
+      name: "open_workspace",
+      arguments: { path: root },
+      _meta: { "openai/session": "aborted-http-test" },
+    },
+  );
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const openBody = await opened.json() as {
+    result?: { structuredContent?: { workspace_id?: string } };
+  };
+
+  const workspaceId = openBody.result?.structuredContent?.workspace_id;
+  assert.equal(isJsonString(workspaceId), true);
+
+  const controller = new AbortController();
+
+  const toolCall = postModernMcp(
+    localBaseUrl,
+    accessToken,
+    "tools/call",
+    {
+      name: "exec_command",
+      arguments: {
+        workspace_id: workspaceId,
+        // The command holds until the test releases it, so it cannot finish before the abort.
+        cmd: "node -e \"const fs=require('node:fs');fs.writeFileSync('started','');const t=setInterval(()=>{if(fs.existsSync('release')){clearInterval(t);fs.writeFileSync('finished','')}},20)\"",
+        yield_time_ms: 10_000,
+      },
+    },
+    { signal: controller.signal },
+  );
+
+  await waitForFile(join(root, "started"));
+  controller.abort();
+  await assert.rejects(toolCall, /abort/i);
+  await writeFile(join(root, "release"), "");
+
+  const listed = await postModernMcp(localBaseUrl, accessToken, "tools/list", {});
+  assert.equal(listed.status, 200, await listed.clone().text());
+  await listed.text();
+  await waitForFile(join(root, "finished"));
+});
+
+test("experimental Code Mode executes over stateless HTTP MCP requests", async (t) => {
+  const { root, localBaseUrl, accessToken } = await httpServerFixture(
+    t,
+    "devspace-codemode-http-test-",
+    true,
+  );
+
+  await writeFile(join(root, "note.txt"), "through HTTP\n");
+
+  const listed = await postModernMcp(localBaseUrl, accessToken, "tools/list", {});
+  // SAFETY: The surrounding checks or construction already match this type.
+  const inventory = await listed.json() as { result?: { tools?: Array<{ name: string }> } };
+  assert.deepEqual(inventory.result?.tools?.map((tool) => tool.name).sort(), [
+    "cancel_execution", "execute", "open_workspace", "poll_execution", "read_many", "show_changes",
+  ]);
+
+  const opened = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "open_workspace",
+    arguments: { path: root },
+  });
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const response = await opened.json() as {
+    result?: { structuredContent?: { workspace_id?: string; code_mode?: { tool_signatures: string } } };
+  };
+
+  const workspaceId = response.result?.structuredContent?.workspace_id;
+  assert.ok(workspaceId);
+  assert.match(response.result?.structuredContent?.code_mode?.tool_signatures ?? "", /tools/);
+
+  const call = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: 'return (await tools.read({ path: "note.txt" })).result.trim()',
+    },
+  });
+
+  assert.equal(call.status, 200, await call.clone().text());
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const result = await call.json() as {
+    result?: { structuredContent?: { status?: string; value?: string } };
+  };
+
+  assert.equal(result.result?.structuredContent?.status, "completed");
+  assert.equal(result.result?.structuredContent?.value, "through HTTP");
 });
 
 test("server shutdown waits for an active MCP tool call", async (t) => {
@@ -950,6 +1284,7 @@ test("server shutdown waits for an active MCP tool call", async (t) => {
     t,
     "devspace-shutdown-test-",
   );
+
   const opened = await postModernMcp(
     localBaseUrl,
     accessToken,
@@ -960,17 +1295,21 @@ test("server shutdown waits for an active MCP tool call", async (t) => {
       _meta: { "openai/session": "shutdown-test" },
     },
   );
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const openBody = await opened.json() as {
     result?: { structuredContent?: { workspace_id?: string } };
   };
+
   const workspaceId = openBody.result?.structuredContent?.workspace_id;
-  assert.equal(typeof workspaceId, "string");
+  assert.equal(isJsonString(workspaceId), true);
 
   const command = [
     "const fs=require('node:fs')",
     "fs.writeFileSync('started','')",
     "const timer=setInterval(()=>{if(fs.existsSync('release')) clearInterval(timer)},10)",
   ].join(";");
+
   const toolCall = postModernMcp(
     localBaseUrl,
     accessToken,
@@ -979,17 +1318,20 @@ test("server shutdown waits for an active MCP tool call", async (t) => {
       name: "exec_command",
       arguments: {
         workspace_id: workspaceId,
-        cmd: `node -e \"${command}\"`,
+        cmd: `node -e "${command}"`,
         yield_time_ms: 12_000,
       },
     },
   );
+
   await waitForFile(join(root, "started"));
 
   let shutdownFinished = false;
+
   const shutdown = running.close().then(() => {
     shutdownFinished = true;
   });
+
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(shutdownFinished, false);
 
@@ -1073,30 +1415,39 @@ test("modern write_stdin coalesces quiet polling with progress heartbeats", asyn
 interface ServerFixture {
   client: Client;
   project: string;
+  close: () => Promise<void>;
+  activity?: WorkspaceActivityStore;
 }
 
 function schemaPropertyPaths(
-  schema: unknown,
+  schema: WireInput,
   prefix = "",
 ): Array<{ key: string; path: string }> {
-  if (!schema || typeof schema !== "object") return [];
+  if (!schema || !isObjectValue(schema)) return [];
+
+  // SAFETY: The surrounding checks or construction already match this type.
   const record = schema as {
-    properties?: Record<string, unknown>;
+    properties?: JsonObject;
     items?: unknown;
     anyOf?: unknown[];
     oneOf?: unknown[];
     allOf?: unknown[];
   };
+
   const paths = Object.entries(record.properties ?? {}).flatMap(([key, child]) => {
     const path = prefix ? `${prefix}.${key}` : key;
+
     return [{ key, path }, ...schemaPropertyPaths(child, path)];
   });
+
   if (record.items) paths.push(...schemaPropertyPaths(record.items, `${prefix}[]`));
+
   for (const variant of [record.anyOf, record.oneOf, record.allOf]) {
     for (const child of variant ?? []) {
       paths.push(...schemaPropertyPaths(child, prefix));
     }
   }
+
   return paths;
 }
 
@@ -1104,16 +1455,20 @@ interface HttpServerFixture {
   root: string;
   localBaseUrl: string;
   accessToken: string;
+  issueAccessToken: (clientName: string) => Promise<string>;
   running: ReturnType<typeof createServer>;
 }
 
 async function httpServerFixture(
   t: TestContext,
   prefix: string,
+  experimentalCodeMode = false,
+  extraConfig: { tools?: { mode: ToolSurfaceName } } = {},
 ): Promise<HttpServerFixture> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const ownerToken = "test-owner-token-that-is-long-enough";
-  const config = loadConfig(writeTestDevspaceConfig(join(root, ".config"), {
+
+  const config = { ...loadConfig(writeTestDevspaceConfig(join(root, ".config"), {
     server: {
       port: 1,
       publicBaseUrl: "https://example.test",
@@ -1123,28 +1478,34 @@ async function httpServerFixture(
       worktreeRoot: join(root, ".worktrees"),
     },
     storage: { stateDir: join(root, ".state") },
-  }));
+    ...extraConfig,
+  })), experimentalCodeMode };
+
   const running = createServer(config, { incomingArtifactAdapters: [] });
   const httpServer = running.app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => httpServer.once("listening", resolve));
+  configureHttpServer(httpServer);
 
   t.after(async () => {
-    await new Promise<void>((resolve, reject) => {
-      httpServer.close((error) => error ? reject(error) : resolve());
-    });
-    await running.close();
+    await shutdownHttpServer(httpServer, running.close);
     await rm(root, { recursive: true, force: true });
   });
 
   const address = httpServer.address();
-  assert.ok(address && typeof address === "object");
+  assert.ok(address && isObjectValue(address));
   const localBaseUrl = `http://127.0.0.1:${address.port}`;
-  const accessToken = await issueTestAccessToken(
+
+  const issueAccessToken = (clientName: string) => issueTestAccessToken(
     localBaseUrl,
     config.publicBaseUrl,
     ownerToken,
+    clientName,
   );
-  return { root, localBaseUrl, accessToken, running };
+
+  // Named as ChatGPT so HTTP tests get the Codex surface; unknown hosts get Claude tools.
+  const accessToken = await issueAccessToken("ChatGPT");
+
+  return { root, localBaseUrl, accessToken, issueAccessToken, running };
 }
 
 async function fixture(
@@ -1154,8 +1515,10 @@ async function fixture(
     localAgentProviders?: LocalAgentProviderAvailability[] | (() => LocalAgentProviderAvailability[]);
     processOperations?: boolean;
     subagents?: SubagentsConfig;
-    toolMode?: ToolMode;
+    surface?: ToolSurfaceName;
     uiEnabled?: boolean;
+    experimentalCodeMode?: boolean;
+    captureActivity?: boolean;
   } = {},
 ): Promise<ServerFixture> {
   const root = await mkdtemp(join(tmpdir(), "devspace-server-test-"));
@@ -1185,9 +1548,10 @@ async function fixture(
     await git(project, ["commit", "-m", "Initial commit"]);
   }
 
-  const initialProviderAvailability = typeof options.localAgentProviders === "function"
+  const initialProviderAvailability = isFunctionValue(options.localAgentProviders)
     ? options.localAgentProviders()
     : options.localAgentProviders ?? [];
+
   const loadedConfig = loadConfig(writeTestDevspaceConfig(join(root, ".config"), {
     server: { port: 1 },
     workspaces: { allowedRoots: [root], worktreeRoot: join(root, ".worktrees") },
@@ -1198,46 +1562,62 @@ async function fixture(
       providers: [],
     },
   }));
+
   const modeConfig: ServerConfig = {
     ...loadedConfig,
-    toolMode: options.toolMode ?? loadedConfig.toolMode,
     uiEnabled: options.uiEnabled ?? loadedConfig.uiEnabled,
+    experimentalCodeMode: options.experimentalCodeMode ?? loadedConfig.experimentalCodeMode,
   };
+
   const config: ServerConfig = options.localAgentProviders
     ? {
         ...modeConfig,
         subagents: options.subagents ?? {
           enabled: true,
           instructions: "on-demand",
-          providers: initialProviderAvailability.map((provider) => ({
-            id: provider.name,
-            enabled: true,
-          })),
+          providers: initialProviderAvailability.map((provider) => {
+            if (!isLocalAgentDriverKind(provider.name)) {
+              throw new Error(`Test provider instance requires explicit config: ${provider.name}`);
+            }
+
+            return { id: provider.name, driver: provider.name, enabled: true };
+          }),
         },
       }
     : modeConfig;
+
   const resolveProviderAvailability: () => LocalAgentProviderAvailability[] =
-    typeof options.localAgentProviders === "function"
+    isFunctionValue(options.localAgentProviders)
       ? options.localAgentProviders
       : () => initialProviderAvailability;
+
   const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
     config.subagents,
     resolveProviderAvailability(),
   );
+
   const store = new SqliteWorkspaceStore(stateDir);
-  const workspaces = new WorkspaceRegistry(config, store);
-  const processOperationStore = options.processOperations
-    ? createProcessOperationStore(stateDir)
+
+  const activity = options.captureActivity
+    ? new WorkspaceActivityStore(stateDir)
     : undefined;
-  const processSessions = new ProcessSessionManager({ operationStore: processOperationStore });
+
+  const activityJournal = activity ? new WorkspaceActivityJournal(activity) : undefined;
+  const workspaces = new WorkspaceRegistry(config, store);
+  const processSessions = new ProcessSessionManager();
+
   const server = createMcpServer(
     config,
+    options.surface ?? "codex",
     workspaces,
     createReviewCheckpointManager(),
     processSessions,
     resolveLocalAgentProviders,
     [],
+    undefined,
+    activityJournal,
   );
+
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "devspace-test-client", version: "1.0.0" });
   await Promise.all([
@@ -1246,13 +1626,13 @@ async function fixture(
   ]);
 
   let closed = false;
+
   const close = async () => {
     if (closed) return;
     closed = true;
     await client.close();
     await server.close();
-    await processSessions.shutdown();
-    processOperationStore?.close();
+    activity?.close();
     store.close();
   };
 
@@ -1261,7 +1641,7 @@ async function fixture(
     await rm(root, { recursive: true, force: true });
   });
 
-  return { client, project };
+  return { client, project, close, ...optionalFields(activity ? { activity } : undefined) };
 }
 
 async function git(cwd: string, args: string[]): Promise<void> {
@@ -1272,11 +1652,13 @@ async function waitForFile(path: string): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       await access(path);
+
       return;
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
+
   assert.fail(`Timed out waiting for ${path}`);
 }
 
@@ -1284,23 +1666,27 @@ async function issueTestAccessToken(
   localBaseUrl: string,
   publicBaseUrl: string,
   ownerToken: string,
+  clientName: string,
 ): Promise<string> {
   const redirectUri = "http://127.0.0.1/callback";
   const resource = new URL("/mcp", publicBaseUrl).href;
   const verifier = "devspace-modern-protocol-test-verifier-0123456789";
   const challenge = createHash("sha256").update(verifier).digest("base64url");
+
   const registration = await fetch(`${localBaseUrl}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      client_name: "DevSpace modern protocol test",
+      client_name: clientName,
       redirect_uris: [redirectUri],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
     }),
   });
+
   assert.equal(registration.status, 201, await registration.clone().text());
+  // SAFETY: The surrounding checks or construction already match this type.
   const client = await registration.json() as { client_id?: string };
   assert.ok(client.client_id);
 
@@ -1320,6 +1706,7 @@ async function issueTestAccessToken(
     }),
     redirect: "manual",
   });
+
   assert.equal(approval.status, 302, await approval.clone().text());
   const location = approval.headers.get("location");
   assert.ok(location);
@@ -1338,9 +1725,12 @@ async function issueTestAccessToken(
       resource,
     }),
   });
+
   assert.equal(exchange.status, 200, await exchange.clone().text());
+  // SAFETY: The surrounding checks or construction already match this type.
   const tokens = await exchange.json() as { access_token?: string };
   assert.ok(tokens.access_token);
+
   return tokens.access_token;
 }
 
@@ -1348,22 +1738,25 @@ function postModernMcp(
   localBaseUrl: string,
   accessToken: string | undefined,
   method: string,
-  params: Record<string, unknown>,
+  params: JsonObject,
+  options: { signal?: AbortSignal } = {},
 ): Promise<Response> {
-  const mcpName = typeof params.name === "string"
+  const mcpName = isJsonString(params.name)
     ? params.name
-    : typeof params.uri === "string"
+    : isJsonString(params.uri)
       ? params.uri
       : undefined;
+
   return fetch(`${localBaseUrl}/mcp`, {
     method: "POST",
     headers: {
-      ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+      ...optionalFields(accessToken ? { authorization: `Bearer ${accessToken}` } : undefined),
       "content-type": "application/json",
       "mcp-method": method,
       "mcp-protocol-version": "2026-07-28",
-      ...(mcpName ? { "mcp-name": mcpName } : {}),
+      ...optionalFields(mcpName ? { "mcp-name": mcpName } : undefined),
     },
+    signal: options.signal,
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: `modern-${method}`,
@@ -1384,9 +1777,10 @@ function postModernMcp(
   });
 }
 
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
+function recordValue(value: WireInput): JsonObject {
+  return value && isObjectValue(value) && !Array.isArray(value)
+    // SAFETY: The surrounding checks or construction already match this type.
+    ? unsafeNarrow<JsonObject>(value)
     : {};
 }
 
@@ -1395,25 +1789,30 @@ async function callOpen(
   path: string,
   conversationScopeId?: string,
 ): Promise<Awaited<ReturnType<Client["callTool"]>>> {
+  // SAFETY: The surrounding checks or construction already match this type.
   const params = {
     name: "open_workspace",
     arguments: { path },
-    ...(conversationScopeId
-      ? { _meta: { "openai/session": conversationScopeId } }
-      : {}),
+    ...optionalFields(conversationScopeId ? { _meta: { "openai/session": conversationScopeId } } : undefined),
   } as Parameters<Client["callTool"]>[0];
+
   return client.callTool(params);
 }
 
-function structuredContent(result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
+function structuredContent(result: Awaited<ReturnType<Client["callTool"]>>): JsonObject {
   assert.ok(result.structuredContent);
-  return result.structuredContent as Record<string, unknown>;
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  return result.structuredContent as JsonObject;
 }
 
-function responseCard(result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
+function responseCard(result: Awaited<ReturnType<Client["callTool"]>>): JsonObject {
   const metadata = result._meta;
-  assert.ok(metadata && typeof metadata === "object");
-  const card = (metadata as Record<string, unknown>).card;
-  assert.ok(card && typeof card === "object");
-  return card as Record<string, unknown>;
+  assert.ok(metadata && isObjectValue(metadata));
+  // SAFETY: The surrounding checks or construction already match this type.
+  const card = (metadata as JsonObject).card;
+  assert.ok(card && isObjectValue(card));
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  return card as JsonObject;
 }

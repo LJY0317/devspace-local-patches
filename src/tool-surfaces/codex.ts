@@ -1,3 +1,4 @@
+import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { spawn } from "node:child_process";
 import { applyPatch } from "../apply-patch.js";
@@ -22,7 +23,6 @@ import {
   type ToolRegistrationContext,
 } from "./types.js";
 import {
-  contentText,
   logProcessSnapshot,
   resultOutputSchema,
   runLoggedToolOperation,
@@ -54,12 +54,13 @@ function processResult(snapshot: ProcessSnapshot): string {
     : snapshot.signal
       ? `Process exited after signal ${snapshot.signal}.`
       : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
+
   return snapshot.output
     ? `${snapshot.output.replace(/\n$/, "")}\n${status}`
     : status;
 }
 
-function processOutputSchema(): z.ZodRawShape {
+function processOutputSchema(): Parameters<typeof z.object>[0] {
   return resultOutputSchema({
     session_id: z.number().optional(),
     operation_id: z.string(),
@@ -77,6 +78,7 @@ function processOutputSchema(): z.ZodRawShape {
 function processToolResponse(snapshot: ProcessSnapshot) {
   const result = processResult(snapshot);
   const content = [textBlock(result)];
+
   return {
     content,
     structuredContent: {
@@ -151,15 +153,18 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
     async ({ workspace_id, patch }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
+
       const applied = await runLoggedToolOperation(
         config,
         { tool: "apply_patch", workspaceId },
         startedAt,
         async () => {
           const workspace = await workspaces.getWorkspace(workspaceId);
+
           return applyPatch(workspace.root, patch);
         },
       );
+
       const paths = applied.files.map((file) => file.path).join(", ");
       const workspace = await workspaces.getWorkspace(workspaceId);
       const hookFeedback = await runPostPatchHook(config.postPatchHook, workspace.root, applied.files);
@@ -267,6 +272,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       const yieldTimeMs = yield_time_ms;
       const maxOutputTokens = max_output_tokens;
       const trace = requestTrace.getStore();
+
       const snapshot = await runLoggedToolOperation(
         config,
         {
@@ -279,10 +285,12 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         startedAt,
         async () => {
           const workspace = await workspaces.getWorkspace(workspaceId);
+
           const cwd = await workspaces.resolveWorkingDirectory(
             workspace,
             workingDirectory,
           );
+
           return processSessions.start({
             workspaceId,
             command: cmd,
@@ -378,28 +386,19 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       const sessionId = session_id;
       const yieldTimeMs = yield_time_ms;
       const maxOutputTokens = max_output_tokens;
+
       const pollResult = await runLoggedToolOperation(
         config,
         { tool: "write_stdin", workspaceId },
         startedAt,
         async () => {
           await workspaces.getWorkspace(workspaceId);
+
           return pollProcessSession(
             processSessions,
-            {
-              workspaceId,
-              sessionId,
-              chars,
-              columns,
-              rows,
-              yieldTimeMs,
-              maxOutputTokens,
-            },
-            {
-              signal: extra.signal,
-              progressToken: extra._meta?.progressToken,
-              sendNotification: extra.sendNotification,
-            },
+            { workspaceId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens },
+            { signal: extra.signal, progressToken: extra._meta?.progressToken,
+              sendNotification: extra.sendNotification },
           );
         },
         (result) => processLogFields(result.snapshot),
@@ -520,7 +519,7 @@ function processStatusOutputSchema(): z.ZodRawShape {
     ended_at: z.string().optional(),
     exit_code: z.number().int().optional(),
     signal: z.string().optional(),
-  });
+  })!;
 }
 
 function processStatusToolResponse(status: ProcessOperationStatus) {
@@ -553,14 +552,16 @@ export function processLogFields<T extends Pick<ProcessSnapshot, "sessionId" | "
   result: T,
 ): Partial<ToolLogFields> {
   const success = result.running || (!result.signal && result.exitCode === 0);
+
   const termination = result.signal
     ? `Process terminated by signal ${result.signal}.`
     : `Process exited with code ${result.exitCode ?? "unknown"}.`;
+
   return {
     sessionId: result.sessionId,
     running: result.running,
     exitCode: result.exitCode,
     success,
-    ...(success ? {} : { error: termination }),
+    ...optionalFields(success ? undefined : { error: termination }),
   };
 }

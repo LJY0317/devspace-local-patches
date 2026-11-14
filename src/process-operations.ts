@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import Database from "better-sqlite3";
+import { openSqlite, transaction, type SqliteDatabase } from "./db/sqlite.js";
 
 export const PROCESS_OPERATION_TERMINAL_RETENTION_HOURS = 24;
 export const PROCESS_OPERATION_TERMINAL_RETENTION_MS =
@@ -135,11 +135,9 @@ export function createProcessOperationStore(
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   chmodSync(stateDir, 0o700);
   const path = processOperationDatabasePath(stateDir);
-  const sqlite = new Database(path);
+  const sqlite = openSqlite(path);
   chmodSync(path, 0o600);
-  sqlite.pragma("journal_mode = WAL");
-  sqlite.pragma("synchronous = NORMAL");
-  sqlite.pragma("busy_timeout = 5000");
+  sqlite.exec("pragma journal_mode = WAL; pragma synchronous = NORMAL; pragma busy_timeout = 5000;");
   sqlite.exec(`
     create table if not exists process_operations (
       session_id integer primary key autoincrement,
@@ -199,7 +197,7 @@ export function createProcessOperationStore(
       where workspace_id = ? and session_id > ?
       ${input.includeCompleted ? "" : "and state not in ('exited', 'signaled', 'spawn_failed')"}
       order by session_id limit ?`;
-    const rows = sqlite.prepare(sql).all(input.workspaceId, input.afterSessionId, input.limit + 1) as ProcessOperationRow[];
+    const rows = sqlite.prepare(sql).all(input.workspaceId, input.afterSessionId, input.limit + 1) as unknown as ProcessOperationRow[];
     const page = rows.slice(0, input.limit).map(rowToRecord);
     return {
       records: page,
@@ -230,13 +228,13 @@ export function createProcessOperationStore(
   // cannot silently become executable again after a server restart.
   pruneExpiredTerminal();
 
-  const reserve = sqlite.transaction((input: {
+  const reserve = (input: {
     operationId: string;
     serverInstanceId: string;
     requestId?: string;
     rpcId?: string;
     workspaceId: string;
-  }): ProcessOperationRecord => {
+  }): ProcessOperationRecord => transaction(sqlite, () => {
     pruneExpiredTerminal();
     if (get(input.operationId)) throw new ProcessOperationExistsError(input.operationId);
     const counts = capacity();
@@ -268,7 +266,7 @@ export function createProcessOperationStore(
     const record = get(input.operationId);
     if (!record) throw new Error(`Failed to read reserved process operation ${input.operationId}.`);
     return record;
-  });
+  }, "immediate");
 
   const update = (
     operationId: string,
@@ -326,7 +324,7 @@ export function newProcessOperationId(): string {
 }
 
 function updateRecord(
-  sqlite: Database.Database,
+  sqlite: SqliteDatabase,
   operationId: string,
   changes: {
     state: ProcessOperationState;
@@ -339,7 +337,7 @@ function updateRecord(
   updatedAt: string,
 ): void {
   const assignments = ["state = ?", "updated_at = ?"];
-  const values: unknown[] = [changes.state, updatedAt];
+  const values: (string | number | null)[] = [changes.state, updatedAt];
   if (changes.pid !== undefined) {
     assignments.push("pid = ?");
     values.push(changes.pid);

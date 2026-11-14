@@ -11,12 +11,14 @@ incident diagnostics, and timer-driven idle lifecycle. Diagnostic evidence is ge
 only on demand or on the corresponding failure path; private logs, authentication state,
 and host-specific incident records are not part of this repository.
 
-Use the upstream [README](README.md) and [setup guide](docs/setup.md) for the public
+Use the upstream [README](README.md) and [quickstart](https://devspace.run/docs/quickstart) for the public
 product workflow. For a source checkout, install the Node.js and pnpm versions declared
 in `package.json`, then run `pnpm install`, `pnpm test`, and `pnpm build`. A source build
 does not replace or restart any already-running DevSpace server.
 
-This repository begins with one independent source commit. Future upstream updates must
-compare with the recorded base, reapply the local behavior to a fresh upstream tree,
-verify the affected contracts, and integrate the resulting source. A normal Git rebase
-onto upstream is not available from this snapshot.
+This repository began with one independent source commit. The v1.1.1 update records
+`upstream/main` as a merge parent while preserving local history. Future upstream updates
+can use a normal Git merge, then reconcile only the affected local behavior and verify
+its contracts. The old legacy JSON configuration migration remains intentionally disabled.
+CI gates typechecks, tests, and package installation; upstream's style-heavy lint is not a
+downstream release gate for the existing local patch style.

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import Database from "better-sqlite3";
+import { openSqlite } from "./db/sqlite.js";
 import test from "node:test";
 import {
   createProcessOperationStore,
@@ -491,7 +491,7 @@ test("operation registry schema stores no command, output, environment, or path 
   }
   store.close();
   const databasePath = processOperationDatabasePath(stateDir);
-  const sqlite = new Database(databasePath, { readonly: true });
+  const sqlite = openSqlite(databasePath, { readOnly: true });
   try {
     const columns = sqlite.prepare("pragma table_info(process_operations)").all() as Array<{ name: string }>;
     const columnNames = columns.map(({ name }) => name).sort();
@@ -624,7 +624,7 @@ async function waitUntilNotAlive(pid: number, startIdentity?: string): Promise<v
 }
 
 function operationRowCount(databasePath: string): number {
-  const sqlite = new Database(databasePath, { readonly: true });
+  const sqlite = openSqlite(databasePath, { readOnly: true });
   try {
     const row = sqlite.prepare("select count(*) as count from process_operations").get() as { count: number };
     return row.count;

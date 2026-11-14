@@ -1,3 +1,5 @@
+import { isJsonString } from "./json-value.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import type { Request } from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -172,7 +174,10 @@ export async function traceTool<T>(
 }
 
 export type LogLevel = "silent" | "error" | "warn" | "info" | "debug";
+
 export type LogFormat = "json" | "pretty";
+
+export type TrustProxyMode = boolean | "loopback";
 
 export interface LoggingConfig {
   level: LogLevel;
@@ -181,11 +186,10 @@ export interface LoggingConfig {
   assets: boolean;
   toolCalls: boolean;
   shellCommands: boolean;
-  trustProxy: boolean;
-  file?: string;
+  trustProxy: TrustProxyMode;
 }
 
-type LogFields = Record<string, unknown>;
+type LogFields = JsonObject;
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = {
   silent: 0,
@@ -217,10 +221,7 @@ export function logEvent(
   };
 
   const line = config.format === "pretty" ? formatPretty(entry) : JSON.stringify(entry);
-  if(config.file){
-    try { appendLogFile(config.file,line+"\n"); return; }
-    catch { /* Optional diagnostics never change the operation result. */ }
-  }
+
   if (level === "error") {
     console.error(line);
   } else if (level === "warn") {
@@ -230,12 +231,16 @@ export function logEvent(
   }
 }
 
-export function requestIp(req: Request, trustProxy: boolean): string | undefined {
-  if (trustProxy) {
+export function requestIp(req: Request, trustProxy: TrustProxyMode): string | undefined {
+  // "loopback" lets Express resolve req.ip from hops appended by a local proxy;
+  // the raw headers here would return client-supplied values.
+  if (trustProxy === true) {
     const cfConnectingIp = firstHeaderValue(req.header("cf-connecting-ip"));
+
     if (cfConnectingIp) return cfConnectingIp;
 
     const forwardedFor = firstHeaderValue(req.header("x-forwarded-for"));
+
     if (forwardedFor) return forwardedFor;
   }
 
@@ -248,6 +253,7 @@ export function requestPath(req: Request): string {
 
 export function commandPreview(command: string): string {
   const normalized = command.replace(/\s+/g, " ").trim();
+
   return normalized.length > 120 ? `${normalized.slice(0, 117)}...` : normalized;
 }
 
@@ -259,6 +265,7 @@ function formatPretty(entry: LogFields): string {
   const ts = String(entry.ts);
   const level = String(entry.level).toUpperCase();
   const event = String(entry.event);
+
   const rest = Object.entries(entry)
     .filter(([key, value]) => !["ts", "level", "event"].includes(key) && value !== undefined)
     .map(([key, value]) => `${key}=${formatPrettyValue(value)}`)
@@ -267,7 +274,8 @@ function formatPretty(entry: LogFields): string {
   return rest ? `${ts} ${level} ${event} ${rest}` : `${ts} ${level} ${event}`;
 }
 
-function formatPrettyValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
+function formatPrettyValue(value: WireInput): string {
+  if (isJsonString(value)) return JSON.stringify(value);
+
   return JSON.stringify(value);
 }
