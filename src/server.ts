@@ -93,7 +93,6 @@ import {
   HOST_FACING_TOOL_CONTRACT_REVISION,
   WORKSPACE_APP_URI,
   toolNames,
-  workspaceIdDescription,
   type ToolContent,
   type ToolSurface,
 } from "./tool-surfaces/types.js";
@@ -521,23 +520,18 @@ function registerMcpSurface(
     {
       title: "Open workspace",
       description:
-        "Start work in a project directory or isolated worktree when no usable workspace_id exists for it. During continued work, reuse the existing workspace_id instead of calling this tool again. By default this uses the actual checkout; set mode=\"worktree\" for isolated or parallel work.",
+        "Open a directory or worktree; reuse the returned workspace_id.",
       inputSchema: {
         path: z
           .string()
-          .describe(
-            "Absolute path, or a leading-tilde home path such as ~/project, to a project directory inside an allowed root.",
-          ),
+          .describe("Absolute or ~/path."),
         mode: z
           .enum(["checkout", "worktree"])
-          .optional()
-          .describe(
-            "Defaults to checkout, which works in the actual directory. Use worktree for isolated or parallel Git work.",
-          ),
+          .optional(),
         base_ref: z
           .string()
           .optional()
-          .describe("Git ref to base a worktree on. Only used with mode=\"worktree\". Defaults to HEAD."),
+          .describe("Worktree base ref."),
       },
       outputSchema: {
         workspace_id: z.string(),
@@ -560,13 +554,10 @@ function registerMcpSurface(
         agent_providers: z.array(workspaceLocalAgentProviderOutputSchema).optional(),
         agents: z.array(workspaceLocalAgentOutputSchema).optional(),
         skill_diagnostics: z.array(z.unknown()).optional(),
-        review: z.discriminatedUnion("available", [
-          z.object({ available: z.literal(true) }),
-          z.object({
-            available: z.literal(false),
-            reason: z.string(),
-          }),
-        ]),
+        review: z.object({
+          available: z.boolean(),
+          reason: z.string().optional(),
+        }),
         instruction: z.string(),
         ...optionalFields(codeModeRegistry ? {
           code_mode: z.object({
@@ -785,38 +776,29 @@ function registerMcpSurface(
     {
       title: "Read file",
       description:
-        [
-          "Read all or part of a file in a workspace.",
-          "Use this tool to inspect relevant AGENTS.md or CLAUDE.md files listed by open_workspace before working in nested directories.",
-          config.skillsEnabled
-            ? "If available skills were returned and a task matches one, read the returned skill path before proceeding."
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" "),
+        config.skillsEnabled
+          ? "Read a file, AGENTS.md/CLAUDE.md, or skill path."
+          : "Read a file or AGENTS.md/CLAUDE.md.",
       inputSchema: {
-        workspace_id: z
-          .string()
-          .describe(workspaceIdDescription),
+        workspace_id: z.string(),
         path: z
           .string()
           .describe(
             config.skillsEnabled
-              ? "File path relative to the workspace root, or a skill path returned by open_workspace."
-              : "File path to read, relative to the workspace root.",
+              ? "File or skill path."
+              : "Relative path.",
           ),
         offset: z
           .number()
           .int()
           .positive()
           .optional()
-          .describe("1-indexed line number to start reading from."),
+          .describe("1-based line."),
         limit: z
           .number()
           .int()
           .positive()
-          .optional()
-          .describe("Maximum number of lines to read."),
+          .optional(),
       },
       outputSchema: resultOutputSchema(),
       annotations: { readOnlyHint: true },
@@ -862,56 +844,40 @@ function registerMcpSurface(
   registrationTarget.registerTool(
     toolNames.readMany,
     {
-      title: "Read multiple files",
+      title: "Read files",
       description:
-        [
-          "Read 1-8 already-known, independent files in one workspace request. Use read instead when one result determines what to inspect next.",
-          "Items fail independently and output is bounded by per-file and total line budgets.",
-          config.skillsEnabled
-            ? "Skill and instruction-file paths accepted by read are also accepted here."
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" "),
+        "Read 1-8 independent files with line budgets.",
       inputSchema: {
-        workspace_id: z
-          .string()
-          .describe(workspaceIdDescription),
+        workspace_id: z.string(),
         reads: z
           .array(z.object({
             path: z
               .string()
               .describe(
                 config.skillsEnabled
-                  ? "File path relative to the workspace root, or an advertised skill path."
-                  : "File path relative to the workspace root.",
+                  ? "File or skill path."
+                  : "Relative path.",
               ),
             offset: z
               .number()
               .int()
               .positive()
-              .optional()
-              .describe("1-indexed line number to start reading from."),
+              .optional(),
             limit: z
               .number()
               .int()
               .positive()
               .max(400)
-              .optional()
-              .describe("Maximum lines for this file. Defaults to 200; maximum 400."),
+              .optional(),
           }))
           .min(1)
-          .max(8)
-          .describe("Independent file reads to perform in order. Maximum 8 items."),
+          .max(8),
         max_total_lines: z
           .number()
           .int()
           .positive()
           .max(1_200)
-          .optional()
-          .describe(
-            "Approximate total returned file-line budget across successful reads. Defaults to 800; maximum 1200. Later items are clipped or skipped to stay within the budget.",
-          ),
+          .optional(),
       },
       outputSchema: resultOutputSchema(),
       annotations: { readOnlyHint: true },
@@ -999,13 +965,13 @@ function registerMcpSurface(
     {
       title: "Show changes",
       description:
-        "Show the changes made in this turn for an open workspace. Call this once after the final related file change and before your final response so the user can review the combined diff. Do not call it after each individual file change.",
+        "Show combined diff once after the final edit.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspace_id: z.string(),
       },
       outputSchema: resultOutputSchema({
         workspace_id: z.string(),
-        review_ref: z.string().regex(/^[0-9a-f]{40,64}$/),
+        review_ref: z.string(),
       }),
       ...workspaceAppDescriptorMeta(config),
       annotations: { readOnlyHint: true },

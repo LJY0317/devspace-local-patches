@@ -14,11 +14,7 @@ type ZodObjectSpec = Parameters<typeof z.object>[0];
 
 export function resultOutputSchema(extra: ZodObjectSpec = {}): ZodObjectSpec {
   return {
-    result: z
-      .string()
-      .describe(
-        "Model-readable result text for follow-up reasoning and plain MCP hosts.",
-      ),
+    result: z.string(),
     ...extra,
   };
 }

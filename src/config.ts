@@ -40,7 +40,6 @@ export interface ServerConfig extends AgentConfig {
   skillPaths: string[];
   devspaceSkillsDir: string;
   logging: LoggingConfig;
-  postPatchHook?: string;
 }
 
 /** Shared execution and presentation settings; no network listener or OAuth credentials. */
@@ -144,7 +143,6 @@ function mcpConfig(files: DevspaceFiles, env: NodeJS.ProcessEnv, publicBaseUrl: 
       ...(local ? { stderr: true } : {}),
       ...(env.DEVSPACE_LOG_FILE?.trim() ? { file: normalizePath(env.DEVSPACE_LOG_FILE) } : {}),
     },
-    postPatchHook: env.DEVSPACE_POST_PATCH_HOOK?.trim() || undefined,
   };
 }
 

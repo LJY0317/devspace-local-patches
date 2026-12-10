@@ -7,7 +7,6 @@ import test, { type TestContext } from "node:test";
 import {
   LocalAgentDaemonAlreadyRunningError,
   LocalAgentDaemonLock,
-  LOCAL_AGENT_DAEMON_SOCKET_NAME,
   ensureLocalAgentDaemonStateDir,
   isProcessAlive,
   localAgentDaemonPaths,

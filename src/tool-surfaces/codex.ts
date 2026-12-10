@@ -1,24 +1,17 @@
 import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
-import { spawn } from "node:child_process";
 import { applyPatch } from "../apply-patch.js";
 import {
   MAX_PROCESS_YIELD_MS,
   type ProcessOperationStatus,
   type ProcessSnapshot,
 } from "../process-sessions.js";
-import {
-  PROCESS_OPERATION_MAX_RECORDS,
-  PROCESS_OPERATION_MAX_TERMINAL_RECORDS,
-  PROCESS_OPERATION_TERMINAL_RETENTION_HOURS,
-} from "../process-operations.js";
 import { pollProcessSession } from "../process-polling.js";
 import { requestTrace } from "../logger.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
   toolNames,
-  workspaceIdDescription,
   type ToolLogFields,
   type ToolRegistrationContext,
 } from "./types.js";
@@ -30,6 +23,12 @@ import {
 } from "./shared.js";
 
 type CodexRegistration = (context: ToolRegistrationContext) => void;
+
+const UUID_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
+
+function uuidString() {
+  return z.string().refine((value) => UUID_RE.test(value), "Invalid UUID");
+}
 
 const CODEX_INSTRUCTIONS = `Follow instructions from ${toolNames.openWorkspace}. Use ${toolNames.readMany} only for 2-8 already-known independent paths; use ${toolNames.read} when one result determines the next. Batch related read-only shell inspections, not unrelated writes. For exec_command calls that may change state or outlive one response, set operation_id first. After an uncertain response, check process_status before starting another command.`;
 
@@ -65,12 +64,12 @@ function processOutputSchema(): Parameters<typeof z.object>[0] {
     session_id: z.number().optional(),
     operation_id: z.string(),
     server_instance_id: z.string(),
-    pid: z.number().int().positive().optional(),
+    pid: z.number().optional(),
     process_start_identity: z.string().optional(),
     running: z.boolean(),
-    exit_code: z.number().int().optional(),
+    exit_code: z.number().optional(),
     signal: z.string().optional(),
-    wall_time_ms: z.number().nonnegative(),
+    wall_time_ms: z.number(),
     output_truncated: z.boolean(),
   });
 }
@@ -97,29 +96,6 @@ function processToolResponse(snapshot: ProcessSnapshot) {
   };
 }
 
-async function runPostPatchHook(
-  command: string | undefined,
-  cwd: string,
-  files: Array<{ path: string; previousPath?: string; operation: string }>,
-): Promise<string | undefined> {
-  if (!command || !files.some((file) => file.path.toLowerCase().endsWith(".md"))) return undefined;
-
-  return new Promise((resolve) => {
-    const child = spawn("/bin/sh", ["-c", command], {
-      cwd,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    let output = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      if (output.length < 8_192) output += chunk;
-    });
-    child.on("error", () => resolve(undefined));
-    child.on("close", () => resolve(output.trim() || undefined));
-    child.stdin.end(JSON.stringify({ cwd, files }));
-  });
-}
-
 function registerApplyPatchTool(context: ToolRegistrationContext): void {
   const { server, config, workspaces } = context;
 
@@ -128,14 +104,12 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
     {
       title: "Apply patch",
       description:
-        "Apply one Codex-style workspace file patch. The patch may add, update, delete, or move files, and all paths are relative to the workspace.",
+        "Apply a Codex-style workspace patch (add/update/delete/move).",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspace_id: z.string(),
         patch: z
           .string()
-          .describe(
-            "Patch text enclosed by *** Begin Patch and *** End Patch markers.",
-          ),
+          .describe("Codex patch (*** Begin/End Patch)."),
       },
       outputSchema: resultOutputSchema({
         additions: z.number(),
@@ -166,12 +140,7 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
       );
 
       const paths = applied.files.map((file) => file.path).join(", ");
-      const workspace = await workspaces.getWorkspace(workspaceId);
-      const hookFeedback = await runPostPatchHook(config.postPatchHook, workspace.root, applied.files);
-      const result = [
-        `Applied patch to ${applied.files.length} file(s): ${paths}`,
-        hookFeedback,
-      ].filter(Boolean).join("\n");
+      const result = `Applied patch to ${applied.files.length} file(s): ${paths}`;
       const content = [textBlock(result)];
 
       return {
@@ -196,61 +165,48 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
   server.registerTool(
     "exec_command",
     {
-      title: "Run workspace command",
+      title: "Run command",
       description:
-        "Run a shell command in the selected workspace using the operating-system permissions of the DevSpace process. The command itself determines what files, processes, or network resources it uses. Returns the result when it exits during the yield window; longer-running commands return a session_id that can be continued with write_stdin.",
+        "Run a shell command; returns on exit or session_id for write_stdin.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        cmd: z.string().min(1).describe("Command line to run in the selected workspace."),
+        workspace_id: z.string(),
+        cmd: z.string().min(1),
         tty: z
           .boolean()
           .optional()
-          .describe(
-            "Allocate a pseudo-terminal for interactive commands. Defaults to false.",
-          ),
+          .describe("PTY."),
         columns: z
           .number()
           .int()
           .min(1)
           .max(1_000)
-          .optional()
-          .describe("Initial PTY width. Defaults to 80."),
+          .optional(),
         rows: z
           .number()
           .int()
           .min(1)
           .max(1_000)
-          .optional()
-          .describe("Initial PTY height. Defaults to 24."),
+          .optional(),
         working_directory: z
           .string()
           .optional()
-          .describe(
-            "Working directory relative to the workspace root. Defaults to the workspace root.",
-          ),
-        operation_id: z
-          .string()
-          .uuid()
+          .describe("Relative cwd."),
+        operation_id: uuidString()
           .optional()
-          .describe(
-            `Optional UUID that identifies this execution for deduplication and recovery. While its record is retained, the same ID refers to the existing execution rather than starting another one. Unresolved executions are retained; terminal records remain available for at least ${PROCESS_OPERATION_TERMINAL_RETENTION_HOURS} hours and may be pruned later. The registry separately bounds unresolved operations at ${PROCESS_OPERATION_MAX_RECORDS} and recent terminal receipts at ${PROCESS_OPERATION_MAX_TERMINAL_RECORDS}; at either capacity, a new operation_id request returns without starting a process. After an uncertain response, use process_status for that operation ID or list_processes to inspect aggregate occupancy before deciding whether a new execution is needed. Omit operation_id for an intentionally new execution.`,
-          ),
+          .describe("UUID for dedup/recovery."),
         yield_time_ms: z
           .number()
           .int()
           .min(0)
           .max(MAX_PROCESS_YIELD_MS)
           .optional()
-          .describe(
-            "Milliseconds to wait before returning a running session. Defaults to 10000, maximum 12000. Use write_stdin for work that runs longer.",
-          ),
+          .describe("Wait ms (default 10000, maximum 12000)."),
         max_output_tokens: z
           .number()
           .int()
           .positive()
           .max(100_000)
-          .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .optional(),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -324,50 +280,39 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Continue process",
       description:
-        "Read new output from a process returned by exec_command and, when needed, send input or resize its terminal. For output-only polling, omit chars and usually omit yield_time_ms; on progress-capable MCP clients DevSpace coalesces quiet polling waits while keeping the response active. The standard interrupt character is \\u0003.",
+        "Poll or send input (\\u0003 interrupts) to a session, or resize PTY.",
       inputSchema: {
-        workspace_id: z
-          .string()
-          .describe("Workspace identifier used to start the process."),
-        session_id: z
-          .number()
-          .describe("Process session identifier returned by exec_command."),
+        workspace_id: z.string(),
+        session_id: z.number(),
         chars: z
           .string()
           .optional()
-          .describe(
-            "Optional input for the running process. Omit or pass an empty string for output-only polling.",
-          ),
+          .describe("Input; omit to poll."),
         columns: z
           .number()
           .int()
           .min(1)
           .max(1_000)
-          .optional()
-          .describe("Resize a PTY to this width."),
+          .optional(),
         rows: z
           .number()
           .int()
           .min(1)
           .max(1_000)
-          .optional()
-          .describe("Resize a PTY to this height."),
+          .optional(),
         yield_time_ms: z
           .number()
           .int()
           .min(0)
           .max(MAX_PROCESS_YIELD_MS)
           .optional()
-          .describe(
-            "Optional single-wait duration, maximum 12000. Omit for ordinary quiet polling so progress-capable clients can coalesce waits; clients without progress support fall back to the normal polling default.",
-          ),
+          .describe("Wait ms (maximum 12000); omit to coalesce."),
         max_output_tokens: z
           .number()
           .int()
           .positive()
           .max(100_000)
-          .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .optional(),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -422,13 +367,10 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Process status",
       description:
-        `Query a retained execution by operation_id without starting or terminating anything. If the operation belongs to this live server instance and its session is still retained, io_available is true and write_stdin can continue it. After a server restart DevSpace may report OS liveness from PID/start identity, but stdin/stdout is not recovered and io_available remains false. Unresolved records are not age-pruned; terminal records are guaranteed for at least ${PROCESS_OPERATION_TERMINAL_RETENTION_HOURS} hours and may become unknown after later pruning.`,
+        "Query operation_id without starting/stopping. io_available=true allows write_stdin.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        operation_id: z
-          .string()
-          .uuid()
-          .describe("Operation identifier supplied to or returned by exec_command."),
+        workspace_id: z.string(),
+        operation_id: uuidString(),
       },
       outputSchema: processStatusOutputSchema(),
       annotations: {
@@ -454,24 +396,23 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     },
   );
 
-  const { result: _resultField, ...processEntryShape } = processStatusOutputSchema();
   server.registerTool(
     "list_processes",
     {
-      title: "List process reservations",
-      description: "Inspect a bounded page of saved operations in this workspace and service-wide count-only capacity. No commands, outputs, credentials, cross-workspace identities, process signals or OS liveness probes. For an exact live observation, use process_status.",
+      title: "List processes",
+      description: "List saved workspace operations and capacity (no OS probes).",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspace_id: z.string(),
         after_session_id: z.number().int().min(0).optional(),
         limit: z.number().int().min(1).max(50).optional(),
         include_completed: z.boolean().optional(),
       },
       outputSchema: resultOutputSchema({
         observation: z.literal("registry"),
-        capacity: z.object({ unresolved_count: z.number().int(), terminal_count: z.number().int(),
-          unresolved_limit: z.number().int(), terminal_limit: z.number().int() }),
-        processes: z.array(z.object(processEntryShape)),
-        next_after_session_id: z.number().int().nullable(),
+        capacity: z.object({ unresolved_count: z.number(), terminal_count: z.number(),
+          unresolved_limit: z.number(), terminal_limit: z.number() }),
+        processes: z.array(z.object(processEntryOutputSchema())),
+        next_after_session_id: z.number().nullable(),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -500,8 +441,8 @@ function processStatusOutputSchema(): z.ZodRawShape {
   return resultOutputSchema({
     operation_id: z.string(),
     server_instance_id: z.string(),
-    session_id: z.number().int().positive(),
-    pid: z.number().int().positive().optional(),
+    session_id: z.number(),
+    pid: z.number().optional(),
     process_start_identity: z.string().optional(),
     state: z.enum([
       "starting",
@@ -517,9 +458,27 @@ function processStatusOutputSchema(): z.ZodRawShape {
     started_at: z.string(),
     updated_at: z.string(),
     ended_at: z.string().optional(),
-    exit_code: z.number().int().optional(),
+    exit_code: z.number().optional(),
     signal: z.string().optional(),
   })!;
+}
+
+function processEntryOutputSchema(): z.ZodRawShape {
+  return {
+    operation_id: z.string(),
+    server_instance_id: z.string(),
+    session_id: z.number(),
+    pid: z.number().optional(),
+    process_start_identity: z.string().optional(),
+    state: z.string(),
+    liveness: z.string(),
+    io_available: z.boolean(),
+    started_at: z.string(),
+    updated_at: z.string(),
+    ended_at: z.string().optional(),
+    exit_code: z.number().optional(),
+    signal: z.string().optional(),
+  };
 }
 
 function processStatusToolResponse(status: ProcessOperationStatus) {

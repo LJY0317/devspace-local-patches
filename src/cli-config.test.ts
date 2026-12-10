@@ -20,7 +20,7 @@ test("config set tells users to restart the running server", () => {
     );
 
     assert.match(stdout, /Updated .*config\.jsonc/);
-    assert.match(stdout, /Restart `devspace serve` to apply this change/);
+    assert.match(stdout, /Restart the affected HTTP server or reconnect the stdio client to apply the change/);
     assert.equal(loadDevspaceFiles(env).config.server.publicBaseUrl, "https://example.com");
   } finally {
     rmSync(configDir, { recursive: true, force: true });

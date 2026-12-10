@@ -20,9 +20,6 @@ export const LOCAL_AGENT_DAEMON_LOCK_NAME = "agentd.lock";
 export const LOCAL_AGENT_DAEMON_SECRET_NAME = "agentd.secret";
 export const LOCAL_AGENT_DAEMON_LOG_NAME = "agentd.log";
 
-const MAX_PORTABLE_UNIX_SOCKET_PATH_BYTES = 96;
-const UNIX_SOCKET_FALLBACK_ROOT = "/tmp";
-
 export interface LocalAgentDaemonPaths {
   stateDir: string;
   socketPath: string;
@@ -246,8 +243,4 @@ function isDaemonSecret(secret: string): boolean {
 
 function hashStateDir(stateDir: string): string {
   return createHash("sha256").update(stateDir).digest("hex").slice(0, 24);
-}
-
-function currentUserKey(): string {
-  return typeof process.getuid === "function" ? String(process.getuid()) : "current";
 }
