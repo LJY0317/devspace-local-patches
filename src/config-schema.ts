@@ -4,7 +4,7 @@ import { subagentsConfigSchema } from "./local-agent-config.js";
 export const DEVSPACE_CONFIG_VERSION = 1 as const;
 
 export const DEVSPACE_CONFIG_SCHEMA_URL =
-  "https://raw.githubusercontent.com/Waishnav/devspace/main/schema/v1/devspace.schema.json";
+  "https://raw.githubusercontent.com/LJY0317/devspace-local-patches/local-patches/schema/v1/devspace.schema.json";
 
 const serverConfigSchema = z.object({
   host: z.string().trim().min(1).default("127.0.0.1"),
@@ -88,6 +88,12 @@ export const devspaceConfigSchema = z.object({
   $schema: z.string().url().default(DEVSPACE_CONFIG_SCHEMA_URL),
   configVersion: z.literal(DEVSPACE_CONFIG_VERSION),
   server: serverConfigSchema,
+  mcp: z.object({
+    deviceName: z.string().trim().min(1).max(120).nullable().optional()
+      .describe("Device label; omit to use the host name, or use null to omit the suffix."),
+    localDeviceSuffix: z.boolean().optional()
+      .describe("Also show the device label on the local MCP server."),
+  }).strict().optional(),
   workspaces: workspacesConfigSchema,
   storage: storageConfigSchema,
   tools: toolsConfigSchema,

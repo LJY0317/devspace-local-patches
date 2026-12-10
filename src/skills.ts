@@ -17,7 +17,7 @@ import {
   type Skill,
   type LoadSkillsResult,
 } from "@earendil-works/pi-coding-agent";
-import type { ServerConfig } from "./config.js";
+import type { McpConfig } from "./config.js";
 import { expandHomePath, isPathInsideRoot } from "./roots.js";
 import { workflowsEnabled } from "./workflow-flag.js";
 
@@ -46,7 +46,7 @@ function bundledSkillsDir(): string {
 }
 
 // Sync every bundled file, not just SKILL.md, so references a skill points to (such as reference.md) ship with it.
-function syncManagedSkill(config: ServerConfig, name: ManagedSkillName): void {
+function syncManagedSkill(config: McpConfig, name: ManagedSkillName): void {
   const sourceDir = join(bundledSkillsDir(), name);
 
   for (const file of readdirSync(sourceDir)) {
@@ -83,7 +83,7 @@ function syncManagedFile(sourcePath: string, targetPath: string, name: ManagedSk
   }
 }
 
-export function effectiveSkillPaths(config: ServerConfig, cwd: string): string[] {
+export function effectiveSkillPaths(config: McpConfig, cwd: string): string[] {
   const defaultPathCandidates = [
     join(homedir(), ".agents", "skills"),
     resolve(cwd, ".agents", "skills"),
@@ -111,7 +111,7 @@ function resolveSkillPath(path: string, cwd: string): string {
   return resolve(cwd, expandHomePath(path));
 }
 
-export function loadWorkspaceSkills(config: ServerConfig, cwd: string): LoadedSkills {
+export function loadWorkspaceSkills(config: McpConfig, cwd: string): LoadedSkills {
   if (!config.skillsEnabled) return { skills: [], diagnostics: [] };
 
   const managedNames = managedSkillNames();
@@ -149,7 +149,7 @@ export function loadWorkspaceSkills(config: ServerConfig, cwd: string): LoadedSk
 }
 
 function withoutManagedSkills(
-  config: ServerConfig,
+  config: McpConfig,
   result: LoadSkillsResult,
   managedNames: readonly ManagedSkillName[],
 ): LoadedSkills {

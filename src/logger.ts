@@ -187,6 +187,7 @@ export interface LoggingConfig {
   toolCalls: boolean;
   shellCommands: boolean;
   trustProxy: TrustProxyMode;
+  stderr?: boolean;
 }
 
 type LogFields = JsonObject;
@@ -222,7 +223,7 @@ export function logEvent(
 
   const line = config.format === "pretty" ? formatPretty(entry) : JSON.stringify(entry);
 
-  if (level === "error") {
+  if (config.stderr || level === "error") {
     console.error(line);
   } else if (level === "warn") {
     console.warn(line);

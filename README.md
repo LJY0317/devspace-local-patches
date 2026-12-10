@@ -73,6 +73,10 @@ credentials.
 
 ## Installation
 
+For this downstream version, build and install the archive from the
+`local-patches` branch as described in [DOWNSTREAM.md](DOWNSTREAM.md).
+The upstream installer below installs upstream DevSpace, not these patches.
+
 macOS, Linux, and WSL:
 
 ```bash
@@ -183,6 +187,40 @@ workspace and:
 > DevSpace. Don't point it at anything that would violate your provider's terms.
 > Used normally, you're fine. (Based on OpenAI's Usage Policies and Service Terms
 > as of June 2026.)
+
+## Device-local MCP (downstream)
+
+Local MCP uses the same workspace tools over standard stdio. The MCP client
+launches the command on its own computer; it needs neither a public URL nor an
+OAuth password. Configure explicit project roots in `~/.devspace/config.jsonc`
+before connecting. A local-only setup can use this minimal configuration:
+
+```json
+{
+  "configVersion": 1,
+  "workspaces": { "allowedRoots": ["/absolute/path/to/project"] }
+}
+```
+
+On Windows, use the actual Windows path (JSON backslashes must be escaped) and
+install Git Bash, or use the WSL installation for WSL files and tools. Run
+`devspace local-mcp config` to generate the stdio client registration with
+absolute Node and CLI paths. Paste it into a compatible local MCP host's
+configuration, or use the command and arguments in its registration UI.
+The client owns the local process; closing the connection stops its execution
+sessions. Local MCP uses the configured tool surface (default Claude-compatible),
+does not start an HTTP listener, and does not expose the remote-only web cards
+or incoming remote artifact downloads. Files and shell tools run under your OS
+user's permissions; allowed roots govern workspace admission, not a shell sandbox.
+
+The remote command remains `devspace serve` with OAuth. Device labels default
+to the computer hostname for Remote; Local has no suffix by default. Set
+`devspace config set deviceName "My laptop"` to choose a friendly name,
+`devspace config set deviceName null` to omit the suffix, or
+`devspace config set localDeviceSuffix true` to add it to Local as well.
+The host may have its own independent display name. These labels do not change
+the tool identifiers or confer access to another device. Each computer must
+have its own installation and authorization; do not copy credentials between them.
 
 ## Mental Model
 

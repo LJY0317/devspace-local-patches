@@ -12,7 +12,7 @@ import type {
 import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
-import type { ServerConfig } from "./config.js";
+import type { McpConfig } from "./config.js";
 import {
   createManagedWorktree,
   discardRestoredManagedWorktree,
@@ -120,7 +120,7 @@ export class WorkspaceRegistry {
   >();
 
   constructor(
-    private readonly config: ServerConfig,
+    private readonly config: McpConfig,
     private readonly store?: WorkspaceStore,
   ) {}
 

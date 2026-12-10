@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { hostname } from "node:os";
 import { expandHomePath } from "./roots.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
@@ -27,6 +28,7 @@ export interface ServerConfig extends AgentConfig {
   oauth: OAuthConfig;
   allowedHosts: string[];
   publicBaseUrl: string;
+  mcpTitle?: string;
   /** Explicit `tools.mode`; when set it wins over host detection. */
   toolSurfaceOverride: "claude" | "codex" | undefined;
   experimentalCodeMode: boolean;
@@ -40,6 +42,9 @@ export interface ServerConfig extends AgentConfig {
   logging: LoggingConfig;
   postPatchHook?: string;
 }
+
+/** Shared execution and presentation settings; no network listener or OAuth credentials. */
+export type McpConfig = Omit<ServerConfig, "host" | "port" | "oauth" | "allowedHosts">;
 
 /**
  * Agent commands need no server setup. Without a `subagents` key they detect the installed
@@ -87,7 +92,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   ];
 
   return {
-    ...agentConfig(files, env, resolveSubagentsConfig(stored.subagents ?? disabledSubagentsConfig())),
+    ...mcpConfig(files, env, publicBaseUrl, false),
     host,
     port,
     oauth: {
@@ -102,19 +107,41 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       allowedRedirectHosts: stored.oauth.allowedRedirectHosts,
     },
     allowedHosts: normalizeAllowedHosts(derivedAllowedHosts),
+  };
+}
+
+/** A stdio client runs on this device; never require a tunnel or OAuth secret. */
+export function loadLocalMcpConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
+  const files = loadDevspaceFiles(env, { readAuth: false });
+  if (!files.configExists || files.config.workspaces.allowedRoots.length === 0) {
+    throw new Error("Configure workspaces.allowedRoots in config.jsonc before starting local MCP.");
+  }
+  return mcpConfig(files, env, localPublicBaseUrl("127.0.0.1", files.config.server.port), true);
+}
+
+function mcpConfig(files: DevspaceFiles, env: NodeJS.ProcessEnv, publicBaseUrl: string, local: boolean): McpConfig {
+  const stored = files.config;
+  const label = stored.mcp?.deviceName === undefined
+    ? hostname().replace(/\.local$/i, "").trim().slice(0, 120)
+    : stored.mcp.deviceName;
+  const suffix = label && (!local || stored.mcp?.localDeviceSuffix) ? ` (${label})` : "";
+  return {
+    ...agentConfig(files, env, resolveSubagentsConfig(stored.subagents ?? disabledSubagentsConfig())),
     publicBaseUrl,
+    mcpTitle: `DevSpace ${local ? "Local" : "Remote"}${suffix}`,
     toolSurfaceOverride: stored.tools.mode,
     experimentalCodeMode: env.DEVSPACE_EXPERIMENTAL_CODE_MODE === "1",
-    uiEnabled: stored.ui.enabled,
+    uiEnabled: !local && stored.ui.enabled,
     activity: stored.activity,
-    artifactsEnabled: stored.artifacts.enabled,
+    artifactsEnabled: !local && stored.artifacts.enabled,
     artifactMaxFileBytes: stored.artifacts.maxFileBytes,
     skillsEnabled: stored.skills.enabled,
     skillPaths: stored.skills.paths,
     devspaceSkillsDir: devspaceSkillsDir(env),
     logging: {
       ...stored.logging,
-      trustProxy: stored.server.trustProxy,
+      trustProxy: local ? false : stored.server.trustProxy,
+      ...(local ? { stderr: true } : {}),
       ...(env.DEVSPACE_LOG_FILE?.trim() ? { file: normalizePath(env.DEVSPACE_LOG_FILE) } : {}),
     },
     postPatchHook: env.DEVSPACE_POST_PATCH_HOOK?.trim() || undefined,

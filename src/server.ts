@@ -35,7 +35,8 @@ import {
   isArtifactDownloadSupportedPlatform,
   registerArtifactTools,
 } from "./artifact-tools.js";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { loadConfig, type McpConfig, type ServerConfig } from "./config.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
@@ -99,10 +100,10 @@ import {
 
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 
-function mcpServerInfo() {
+function mcpServerInfo(config: McpConfig) {
   return {
     name: "devspace",
-    title: "DevSpace",
+    title: config.mcpTitle ?? "DevSpace",
     version: DEVSPACE_VERSION,
     description:
       "Coding tools for project workspaces. Open each project or worktree once, then reuse its workspace_id.",
@@ -154,7 +155,7 @@ interface WorkspaceAppManifestEntry {
 type WorkspaceAppManifest = Record<string, WorkspaceAppManifestEntry>;
 
 function serverInstructions(
-  config: ServerConfig,
+  config: McpConfig,
   toolSurface: ToolSurface,
 ): string {
   if (config.experimentalCodeMode) {
@@ -319,7 +320,7 @@ function nodeMcpResponse(response: globalThis.Response): globalThis.Response {
   });
 }
 
-function assetBaseUrl(config: ServerConfig): string {
+function assetBaseUrl(config: McpConfig): string {
   return `${config.publicBaseUrl.replace(/\/+$/, "")}/mcp-app-assets`;
 }
 
@@ -347,7 +348,7 @@ function assetUrl(baseUrl: string, assetPath: string): string {
   return `${baseUrl}/${assetPath.replace(/^\/+/, "")}`;
 }
 
-function workspaceAppHtml(config: ServerConfig): string {
+function workspaceAppHtml(config: McpConfig): string {
   const baseUrl = assetBaseUrl(config);
   const entry = getWorkspaceAppManifestEntry();
 
@@ -375,7 +376,7 @@ ${stylesheets}
 </html>`;
 }
 
-function appCsp(config: ServerConfig) {
+function appCsp(config: McpConfig) {
   const publicBaseUrl = config.publicBaseUrl.replace(/\/+$/, "");
 
   return {
@@ -408,7 +409,7 @@ async function assertWorkspaceAppAssets(): Promise<void> {
 }
 
 export function createMcpServer(
-  config: ServerConfig,
+  config: McpConfig,
   surface: ToolSurfaceName,
   workspaces: WorkspaceRegistry,
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
@@ -421,7 +422,7 @@ export function createMcpServer(
   const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : surface);
 
   const server = new McpServer(
-    mcpServerInfo(),
+    mcpServerInfo(config),
     {
       instructions: serverInstructions(config, toolSurface),
     },
@@ -464,7 +465,7 @@ export function createMcpServer(
 
 function registerMcpSurface(
   server: McpRegistrationTarget,
-  config: ServerConfig,
+  config: McpConfig,
   toolSurface: ToolSurface,
   workspaces: WorkspaceRegistry,
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
@@ -482,7 +483,7 @@ function registerMcpSurface(
 
   const internalTarget = codeModeRegistry?.registrationTarget ?? registrationTarget;
 
-  registerAppResource(
+  if (config.uiEnabled) registerAppResource(
     registrationTarget,
     "DevSpace Diff Card",
     WORKSPACE_APP_URI,
@@ -1190,6 +1191,96 @@ function withObservedToolHandlers(
   };
 }
 
+/** Both transports own their connection's processes and share the installed workspace store. */
+function createExecutionRuntime(config: McpConfig, serverInstanceId = randomUUID()) {
+  const workspaceStore = createWorkspaceStore(config.stateDir);
+  const workspaces = new WorkspaceRegistry(config, workspaceStore);
+  const reviewCheckpoints = createReviewCheckpointManager();
+  const processOperationStore = createProcessOperationStore(config.stateDir, {
+    onCapacity: (kind, capacity) => logEvent(config.logging, "warn", "process_capacity_rejected", {
+      reasonClass: kind === "terminal" ? "terminal_history_full" : "unresolved_registry_full",
+      unresolvedCount: capacity.unresolvedCount,
+      terminalCount: capacity.terminalCount,
+      unresolvedLimit: capacity.unresolvedLimit,
+      terminalLimit: capacity.terminalLimit,
+    }),
+  });
+  const processSessions = new ProcessSessionManager({
+    serverInstanceId,
+    operationStore: processOperationStore,
+    onLifecycleEvent: (event) => logProcessLifecycle(config, event),
+    onProvenanceError: (error, operationId) => logEvent(config.logging, "warn", "process_provenance_error", {
+      operationId,
+      errorClass: diagnosticToolFailureClass(error),
+    }),
+  });
+  const toolActivities = new ToolActivityTracker();
+  const workspaceActivity = new WorkspaceActivityStore(config.stateDir, config.activity.maxTurns);
+
+  const workspaceActivityJournal = config.activity.enabled
+    ? new WorkspaceActivityJournal(workspaceActivity, (error) => {
+      logEvent(config.logging, "warn", "workspace_activity_journal_error", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    })
+    : undefined;
+
+  const localAgentProviders = buildLocalAgentProviderStatuses(
+    config.subagents,
+    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
+  );
+
+  const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
+    config.subagents,
+    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
+  );
+
+  return {
+    workspaces, reviewCheckpoints, processSessions, toolActivities, workspaceActivity,
+    workspaceActivityJournal, localAgentProviders, resolveLocalAgentProviders,
+    async close() {
+      await toolActivities.waitForIdle();
+      workspaceActivity.close();
+      await processSessions.shutdown();
+      processOperationStore.close();
+      workspaceStore.close?.();
+    },
+  };
+}
+
+/** A real MCP stdio transport, with no HTTP listener or remote authorization bypass. */
+export async function serveLocalMcp(config: McpConfig): Promise<void> {
+  const runtime = createExecutionRuntime(config);
+  const server = createMcpServer(
+    config, config.toolSurfaceOverride ?? detectToolSurface({}),
+    runtime.workspaces, runtime.reviewCheckpoints, runtime.processSessions,
+    runtime.resolveLocalAgentProviders, [], runtime.toolActivities.track, runtime.workspaceActivityJournal,
+  );
+  const transport = new StdioServerTransport();
+  let finish!: () => void;
+  const closed = new Promise<void>((resolve) => { finish = resolve; });
+  const onclose = server.server.onclose;
+  server.server.onclose = () => { onclose?.(); finish(); };
+  process.stdin.once("end", finish);
+  process.stdin.once("close", finish);
+  process.once("SIGINT", finish);
+  process.once("SIGTERM", finish);
+  try {
+    await server.connect(transport);
+    await closed;
+  } finally {
+    process.stdin.off("end", finish);
+    process.stdin.off("close", finish);
+    process.off("SIGINT", finish);
+    process.off("SIGTERM", finish);
+    try {
+      await server.close();
+    } finally {
+      await runtime.close();
+    }
+  }
+}
+
 export interface CreateServerOptions {
   incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
 }
@@ -1221,49 +1312,11 @@ export function createServer(
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
   });
 
-  const workspaceStore = createWorkspaceStore(config.stateDir);
-  const workspaces = new WorkspaceRegistry(config, workspaceStore);
-  const reviewCheckpoints = createReviewCheckpointManager();
-  const processOperationStore = createProcessOperationStore(config.stateDir, {
-    onCapacity: (kind, capacity) => logEvent(config.logging, "warn", "process_capacity_rejected", {
-      reasonClass: kind === "terminal" ? "terminal_history_full" : "unresolved_registry_full",
-      unresolvedCount: capacity.unresolvedCount,
-      terminalCount: capacity.terminalCount,
-      unresolvedLimit: capacity.unresolvedLimit,
-      terminalLimit: capacity.terminalLimit,
-    }),
-  });
-  const processSessions = new ProcessSessionManager({
-    serverInstanceId,
-    operationStore: processOperationStore,
-    onLifecycleEvent: (event) => logProcessLifecycle(config, event),
-    onProvenanceError: (error, operationId) => logEvent(config.logging, "warn", "process_provenance_error", {
-      operationId,
-      errorClass: diagnosticToolFailureClass(error),
-    }),
-  });
+  const runtime = createExecutionRuntime(config, serverInstanceId);
+  const { workspaces, reviewCheckpoints, processSessions, toolActivities, workspaceActivity,
+    workspaceActivityJournal, localAgentProviders, resolveLocalAgentProviders } = runtime;
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
-  const toolActivities = new ToolActivityTracker();
-  const workspaceActivity = new WorkspaceActivityStore(config.stateDir, config.activity.maxTurns);
-
-  const workspaceActivityJournal = config.activity.enabled
-    ? new WorkspaceActivityJournal(workspaceActivity, (error) => {
-      logEvent(config.logging, "warn", "workspace_activity_journal_error", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    })
-    : undefined;
-
-  const localAgentProviders = buildLocalAgentProviderStatuses(
-    config.subagents,
-    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
-  );
-
-  const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
-    config.subagents,
-    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
-  );
 
   const compileModernSurface = (name: ToolSurfaceName) => {
     const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : name);
@@ -1316,7 +1369,7 @@ export function createServer(
     })];
 
     const adapter = createModernMcpServerAdapter(
-      mcpServerInfo(),
+      mcpServerInfo(config),
       { instructions: serverInstructions(config, toolSurface) },
     );
 
@@ -1436,7 +1489,7 @@ export function createServer(
       baseUrl: new URL(config.publicBaseUrl),
       resourceServerUrl,
       scopesSupported: config.oauth.scopes,
-      resourceName: "DevSpace",
+      resourceName: config.mcpTitle ?? "DevSpace Remote",
     }),
   );
 
@@ -1577,12 +1630,11 @@ export function createServer(
         }
 
         await codeModeExecutions?.shutdown();
-        await toolActivities.waitForIdle();
-        workspaceActivity.close();
-        await processSessions.shutdown();
-        processOperationStore.close();
-        oauthProvider.close();
-        workspaceStore.close?.();
+        try {
+          await runtime.close();
+        } finally {
+          oauthProvider.close();
+        }
       })();
 
       return closePromise;

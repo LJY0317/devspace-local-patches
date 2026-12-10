@@ -19,7 +19,7 @@ import {
 } from "./artifact-destination.js";
 import { ArtifactError } from "./artifact-error.js";
 import { parseSafeWindowsArtifactRelativePath } from "./artifact-path-windows.js";
-import type { ServerConfig } from "./config.js";
+import type { McpConfig } from "./config.js";
 import {
   describeIncomingArtifactValue,
   IncomingArtifactAdapterRegistry,
@@ -53,7 +53,7 @@ const openAIFileReferenceInputSchema = z.strictObject({
 });
 
 export interface ArtifactToolRegistrationOptions {
-  config: ServerConfig;
+  config: McpConfig;
   workspaces: WorkspaceRegistry;
   incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
 }
@@ -287,7 +287,7 @@ export function artifactToolLogFields(
 }
 
 async function executeArtifactTool(
-  config: ServerConfig,
+  config: McpConfig,
   input: JsonObject,
   operation: () => Promise<{
     publicResult: { path: string };

@@ -1,7 +1,7 @@
 import type { JsonObject } from "../json-value.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ProcessSessionManager } from "../process-sessions.js";
-import type { ServerConfig } from "../config.js";
+import type { McpConfig } from "../config.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 
 export const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
@@ -85,7 +85,7 @@ export interface ToolWidgetDescriptorMeta {
 
 export interface ToolRegistrationContext {
   server: Pick<McpServer, "registerTool" | "registerResource">;
-  config: ServerConfig;
+  config: McpConfig;
   workspaces: WorkspaceRegistry;
   processSessions: ProcessSessionManager;
 }

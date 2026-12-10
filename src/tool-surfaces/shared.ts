@@ -1,6 +1,6 @@
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
-import type { ServerConfig } from "../config.js";
+import type { McpConfig } from "../config.js";
 import type { ProcessLifecycleEvent, ProcessSnapshot } from "../process-sessions.js";
 import {
   WORKSPACE_APP_URI,
@@ -23,7 +23,7 @@ export function resultOutputSchema(extra: ZodObjectSpec = {}): ZodObjectSpec {
   };
 }
 
-export function workspaceAppDescriptorMeta(config: ServerConfig): ToolWidgetDescriptorMeta {
+export function workspaceAppDescriptorMeta(config: McpConfig): ToolWidgetDescriptorMeta {
   if (!config.uiEnabled) return { _meta: {} };
 
   return {
@@ -36,7 +36,7 @@ export function workspaceAppDescriptorMeta(config: ServerConfig): ToolWidgetDesc
   };
 }
 
-export function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
+export function logToolCall(config: McpConfig, fields: ToolLogFields): void {
   if (!config.logging.toolCalls) return;
 
   // Tool failure strings, file paths and working directories can contain
@@ -56,7 +56,7 @@ export function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
 }
 
 export function logProcessSnapshot(
-  config: Pick<ServerConfig, "logging">,
+  config: Pick<McpConfig, "logging">,
   fields: {
     tool: string;
     workspaceId: string;
@@ -87,7 +87,7 @@ export function logProcessSnapshot(
 }
 
 export function logProcessLifecycle(
-  config: Pick<ServerConfig, "logging">,
+  config: Pick<McpConfig, "logging">,
   event: ProcessLifecycleEvent,
 ): void {
   if (!config.logging.toolCalls) return;
@@ -108,7 +108,7 @@ export function logProcessLifecycle(
 }
 
 export async function runLoggedToolOperation<T>(
-  config: ServerConfig,
+  config: McpConfig,
   fields: Omit<ToolLogFields, "success" | "durationMs" | "error">,
   startedAt: number,
   operation: () => Promise<T>,
@@ -149,7 +149,7 @@ function toolErrorPreview(content: ToolContent[]): string | undefined {
 }
 
 export function logFailedToolResponse(
-  config: ServerConfig,
+  config: McpConfig,
   fields: Omit<ToolLogFields, "success" | "durationMs" | "error">,
   _content: ToolContent[],
   startedAt: number,

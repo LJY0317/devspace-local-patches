@@ -13,7 +13,7 @@ import {
   installAgentsSkill,
   renderAgentsSkill,
 } from "./agents-skill.js";
-import { loadAgentConfig, loadConfig } from "./config.js";
+import { loadAgentConfig, loadConfig, loadLocalMcpConfig } from "./config.js";
 import type { AgentConfig, ServerConfig } from "./config.js";
 import { resolveCliWorkspaceContext } from "./cli-workspace.js";
 import {
@@ -79,6 +79,7 @@ import { isManagedWorkflowWorkspace } from "./workflow-workspaces.js";
 
 type Command =
   | "serve"
+  | "local-mcp"
   | "init"
   | "doctor"
   | "config"
@@ -106,6 +107,24 @@ async function main(argv: string[]): Promise<void> {
       await serve();
 
       return;
+    case "local-mcp": {
+      const config = loadLocalMcpConfig();
+      if (args.length === 1 && args[0] === "config") {
+        // Invoke Node directly: no shell wrapper, PATH lookup or Windows .cmd dependency.
+        console.log(JSON.stringify({ mcpServers: { "devspace-local": {
+          command: process.execPath,
+          args: [resolve(process.argv[1]!), "local-mcp"],
+          env: { DEVSPACE_CONFIG_DIR: config.configDir },
+        } } }, null, 2));
+      } else if (args.length === 0) {
+        const { serveLocalMcp } = await import("./server.js");
+        await serveLocalMcp(config);
+      } else {
+        throw new Error("Usage: devspace local-mcp [config]");
+      }
+      return;
+    }
+
     case "init":
       await runInit(parseInitArgs(args));
 
@@ -152,7 +171,8 @@ function normalizeCommand(command: string | undefined): Command {
   if (!command || command === "serve" || command === "start") return "serve";
 
   if (
-    command === "init"
+    command === "local-mcp"
+    || command === "init"
     || command === "doctor"
     || command === "config"
     || command === "worktrees"
@@ -581,8 +601,15 @@ async function runDoctor(): Promise<void> {
   console.log(`SQLite: ${await checkSqlite()}`);
 
   try {
+    console.log(`Local MCP: ${loadLocalMcpConfig().mcpTitle} (stdio ready to configure)`);
+  } catch (error) {
+    console.log(`Local MCP: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
     const config = loadConfig();
-    console.log(`Local MCP URL: http://${config.host}:${config.port}/mcp`);
+    console.log(`Remote MCP: ${config.mcpTitle}`);
+    console.log(`Loopback HTTP MCP URL: http://${config.host}:${config.port}/mcp`);
     console.log(`Public MCP URL: ${new URL("/mcp", config.publicBaseUrl).toString()}`);
     console.log(`Allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
@@ -595,7 +622,7 @@ async function runDoctor(): Promise<void> {
     console.log(`Subagents: ${config.subagents.enabled ? "enabled" : "disabled"}`);
     console.log(`Subagent providers: ${formatLocalAgentProviderStatusSummary(providers)}`);
   } catch (error) {
-    console.log(`Config status: ${error instanceof Error ? error.message : String(error)}`);
+    console.log(`Remote config status: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -613,22 +640,19 @@ function runConfigCommand(args: string[]): void {
     throw new Error(`Unknown config command: ${subcommand}`);
   }
 
-  if (key !== "publicBaseUrl") {
-    throw new Error("Only `devspace config set publicBaseUrl <url|null>` is supported right now.");
-  }
-
   const value = rest.join(" ").trim();
-
-  if (!value) {
-    throw new Error("Missing publicBaseUrl value.");
+  if (!value) throw new Error("Missing config value.");
+  if (key === "publicBaseUrl") {
+    setDevspaceConfigValue(["server", "publicBaseUrl"], normalizeOptionalPublicBaseUrl(value));
+  } else if (key === "deviceName") {
+    setDevspaceConfigValue(["mcp", "deviceName"], value === "null" ? null : value);
+  } else if (key === "localDeviceSuffix" && (value === "true" || value === "false")) {
+    setDevspaceConfigValue(["mcp", "localDeviceSuffix"], value === "true");
+  } else {
+    throw new Error("Supported keys: publicBaseUrl, deviceName, localDeviceSuffix (true|false).");
   }
-
-  setDevspaceConfigValue(
-    ["server", "publicBaseUrl"],
-    normalizeOptionalPublicBaseUrl(value),
-  );
   console.log(`Updated ${files.configPath}`);
-  console.log("Restart `devspace serve` to apply this change to a running server.");
+  console.log("Restart the affected HTTP server or reconnect the stdio client to apply the change.");
 }
 
 async function runWorktreesCommand(args: string[]): Promise<void> {
@@ -675,12 +699,16 @@ function printHelp(): void {
       "",
       "Usage:",
       "  devspace                 Run first-time setup if needed, then start the server",
-      "  devspace serve           Start the server",
+      "  devspace serve           Start the OAuth HTTP server",
+      "  devspace local-mcp        Start device-local MCP over stdio",
+      "  devspace local-mcp config Print stdio client configuration",
       "  devspace init [--yes] [--providers <id,...>] [--public-url <url>] [--roots <path,...>] [--force] [--json]",
       "                           Create or update ~/.devspace/config.jsonc and auth.json",
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
+      "  devspace config set deviceName <name|null>",
+      "  devspace config set localDeviceSuffix <true|false>",
       "  devspace worktrees prune Prune managed worktrees unused for 3 days",
       "  devspace show-changes <review-ref> [--json]",
       "  devspace agents targets [--json]  List usable subagent providers and profiles",

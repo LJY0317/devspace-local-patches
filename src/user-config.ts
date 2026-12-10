@@ -73,7 +73,10 @@ export function devspaceAgentsDir(env: NodeJS.ProcessEnv = process.env): string 
   return join(devspaceConfigDir(env), "agents");
 }
 
-export function loadDevspaceFiles(env: NodeJS.ProcessEnv = process.env): DevspaceFiles {
+export function loadDevspaceFiles(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { readAuth?: boolean } = {},
+): DevspaceFiles {
   const dir = devspaceConfigDir(env);
   const configPath = devspaceConfigPath(env);
   const legacyConfigPath = devspaceLegacyConfigPath(env);
@@ -95,7 +98,7 @@ export function loadDevspaceFiles(env: NodeJS.ProcessEnv = process.env): Devspac
     configExists,
     authExists,
     config: configExists ? readJsoncConfig(configPath) : defaultDevspaceConfig(),
-    auth: authExists ? readJsonFile(authPath, devspaceAuthConfigSchema) : {},
+    auth: authExists && options.readAuth !== false ? readJsonFile(authPath, devspaceAuthConfigSchema) : {},
   };
 }
 

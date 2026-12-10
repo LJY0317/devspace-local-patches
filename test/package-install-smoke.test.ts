@@ -60,6 +60,12 @@ function testPackedPackageLaunchers(): void {
     const config = JSON.parse(cliOutput) as { configVersion?: number };
     assert.equal(config.configVersion, 1);
 
+    const registration = JSON.parse(execInstalledBin(installRoot, "devspace", ["local-mcp", "config"], {
+      ...process.env, ...env, DEVSPACE_OAUTH_OWNER_TOKEN: "",
+    })) as { mcpServers: { "devspace-local": { command: string; args: string[] } } };
+    assert.ok(existsSync(registration.mcpServers["devspace-local"].command));
+    assert.equal(registration.mcpServers["devspace-local"].args.at(-1), "local-mcp");
+
     execInstalledBin(installRoot, "devspace-agentd", [], {
       ...process.env,
       ...env,
