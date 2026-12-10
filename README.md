@@ -151,8 +151,12 @@ multiple redirect URIs, so allowing only the visible production callback
 may still result in a registration rejection. Restart the existing DevSpace
 service when idle and retry the connection; leave Client ID and Client Secret
 blank for dynamic registration. Existing approved OAuth clients do not need
-re-registration. Host availability and end-to-end tool compatibility depend
-on the client; successful registration alone does not prove the full flow.
+re-registration. The server resolves an omitted OAuth scope to the configured
+default scope before approval, and supports the upstream stateless MCP
+initialize/tools-list protocol alongside the current protocol. Both paths
+require the same OAuth and resource checks. Host availability and end-to-end
+tool compatibility depend on the client; successful registration alone does
+not prove the full flow.
 
 Persistent server settings live in `config.jsonc`: use `tools.mode` for an
 optional tool-surface override, `server.trustProxy` for the reverse proxy,

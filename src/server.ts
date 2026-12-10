@@ -1324,7 +1324,9 @@ export function createServer(
 
     return adapter.server;
   }, {
-    legacy: "reject",
+    // Gemini still sends initialize. Use the SDK's upstream stateless
+    // compatibility path behind the same OAuth and resource checks.
+    legacy: "stateless",
     onerror: logMcpHandlerError,
   });
 

@@ -953,6 +953,14 @@ test("HTTP conflicting workspace aliases preserve request IDs and notification s
   }
 });
 
+test("OAuth browser approval preserves the default scope when the client omits scope", async (t) => {
+  const { localBaseUrl, issueAccessToken } = await httpServerFixture(t, "devspace-oauth-default-scope-");
+  const token = await issueAccessToken("Google", null, "client_secret_post");
+  const listed = await postModernMcp(localBaseUrl, token, "tools/list", {});
+  assert.equal(listed.status, 200);
+  assert.ok((await listed.json()).result.tools.length > 0);
+});
+
 test("HTTP endpoint picks the tool surface from the OAuth client", async (t) => {
   const { localBaseUrl, issueAccessToken } = await httpServerFixture(
     t,
@@ -1115,29 +1123,35 @@ test("HTTP endpoint serves modern MCP and stateless legacy clients", async (t) =
   assert.equal(currentHostCall.status, 200, await currentHostCall.clone().text());
   assert.match(await currentHostCall.text(), /modern-only/);
 
-  const legacy = await fetch(`${localBaseUrl}/mcp`, {
+  const legacyRequest = (method: string, params: JsonObject, token?: string) => fetch(`${localBaseUrl}/mcp`, {
     method: "POST",
     headers: {
-      authorization: `Bearer ${accessToken}`,
+      ...optionalFields(token ? { authorization: `Bearer ${token}` } : undefined),
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
-      id: "legacy-initialize",
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "devspace-legacy-test", version: "1.0.0" },
-      },
+      id: `legacy-${method}`,
+      method,
+      params,
     }),
   });
 
-  assert.equal(legacy.status, 400, await legacy.clone().text());
+  const initialize = {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "devspace-legacy-test", version: "1.0.0" },
+  };
+  assert.equal((await legacyRequest("initialize", initialize)).status, 401);
+  const legacy = await legacyRequest("initialize", initialize, accessToken);
+  assert.equal(legacy.status, 200, await legacy.clone().text());
   assert.equal(legacy.headers.get("mcp-session-id"), null);
-  const legacyText = await legacy.text();
-  assert.match(legacyText, /Unsupported protocol version/);
+  assert.match(await legacy.text(), /"protocolVersion"/);
+  const legacyTools = await legacyRequest("tools/list", {}, accessToken);
+  assert.equal(legacyTools.status, 200, await legacyTools.clone().text());
+  assert.equal(legacyTools.headers.get("mcp-session-id"), null);
+  assert.match(await legacyTools.text(), /"open_workspace"/);
 });
 
 test("HTTP request context logs keyed host identity candidates without raw identity values", async (t) => {
@@ -1455,7 +1469,7 @@ interface HttpServerFixture {
   root: string;
   localBaseUrl: string;
   accessToken: string;
-  issueAccessToken: (clientName: string) => Promise<string>;
+  issueAccessToken: (clientName: string, scope?: string | null, authMethod?: "none" | "client_secret_post") => Promise<string>;
   running: ReturnType<typeof createServer>;
 }
 
@@ -1495,11 +1509,13 @@ async function httpServerFixture(
   assert.ok(address && isObjectValue(address));
   const localBaseUrl = `http://127.0.0.1:${address.port}`;
 
-  const issueAccessToken = (clientName: string) => issueTestAccessToken(
+  const issueAccessToken = (clientName: string, scope?: string | null, authMethod?: "none" | "client_secret_post") => issueTestAccessToken(
     localBaseUrl,
     config.publicBaseUrl,
     ownerToken,
     clientName,
+    scope,
+    authMethod,
   );
 
   // Named as ChatGPT so HTTP tests get the Codex surface; unknown hosts get Claude tools.
@@ -1667,6 +1683,8 @@ async function issueTestAccessToken(
   publicBaseUrl: string,
   ownerToken: string,
   clientName: string,
+  scope: string | null = "devspace",
+  authMethod: "none" | "client_secret_post" = "none",
 ): Promise<string> {
   const redirectUri = "http://127.0.0.1/callback";
   const resource = new URL("/mcp", publicBaseUrl).href;
@@ -1681,36 +1699,48 @@ async function issueTestAccessToken(
       redirect_uris: [redirectUri],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: authMethod,
     }),
   });
 
   assert.equal(registration.status, 201, await registration.clone().text());
   // SAFETY: The surrounding checks or construction already match this type.
-  const client = await registration.json() as { client_id?: string };
+  const client = await registration.json() as { client_id?: string; client_secret?: string };
   assert.ok(client.client_id);
+  if (authMethod === "client_secret_post") assert.ok(client.client_secret);
 
+  const query = new URLSearchParams({
+    client_id: client.client_id,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    ...optionalFields(scope === null ? undefined : { scope }),
+    resource,
+    state: "modern-test",
+  });
+  const page = await fetch(`${localBaseUrl}/authorize?${query}`, { redirect: "manual" });
+  assert.equal(page.status, 200);
+  const fields = new URLSearchParams();
+  for (const match of (await page.text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)" \/>/g)) {
+    fields.set(match[1]!, match[2]!);
+  }
+  assert.equal(fields.get("state"), "modern-test");
+  fields.set("owner_token", ownerToken);
   const approval = await fetch(`${localBaseUrl}/authorize`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: client.client_id,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      scope: "devspace",
-      resource,
-      state: "modern-test",
-      owner_token: ownerToken,
-    }),
+    body: fields,
     redirect: "manual",
   });
 
   assert.equal(approval.status, 302, await approval.clone().text());
   const location = approval.headers.get("location");
   assert.ok(location);
-  const code = new URL(location).searchParams.get("code");
+  const callback = new URL(location);
+  assert.equal(callback.searchParams.get("error"), null, callback.searchParams.get("error_description") ?? undefined);
+  assert.equal(callback.searchParams.get("state"), "modern-test");
+  const code = callback.searchParams.get("code");
   assert.ok(code);
 
   const exchange = await fetch(`${localBaseUrl}/token`, {
@@ -1719,6 +1749,7 @@ async function issueTestAccessToken(
     body: new URLSearchParams({
       grant_type: "authorization_code",
       client_id: client.client_id,
+      ...optionalFields(client.client_secret ? { client_secret: client.client_secret } : undefined),
       code,
       code_verifier: verifier,
       redirect_uri: redirectUri,

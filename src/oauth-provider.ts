@@ -146,18 +146,23 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
 
-    if (!requestedScopesAllowed(params.scopes ?? [], this.config.scopes)) {
+    // The SDK represents an omitted OAuth scope as an empty array. Resolve
+    // it before rendering or storing the grant: submitting scope="" would
+    // otherwise be parsed as [""], causing the approval to fail.
+    const scopes = params.scopes?.length ? params.scopes : this.config.scopes;
+    if (!requestedScopesAllowed(scopes, this.config.scopes)) {
       throw new InvalidRequestError("Requested scope is not supported");
     }
+    const effectiveParams = { ...params, scopes };
 
     if (res.req.method !== "POST") {
       res.status(200).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          scopes,
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, effectiveParams),
         }),
       );
 
@@ -172,9 +177,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         formHtml({
           error: "The Owner password was not accepted.",
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          scopes,
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, effectiveParams),
         }),
       );
 
@@ -184,7 +189,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
       clientId: client.client_id,
-      params,
+      params: effectiveParams,
       expiresAtMs: Date.now() + CODE_TTL_MS,
     });
 
