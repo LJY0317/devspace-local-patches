@@ -206,34 +206,11 @@ function formatAvailableAgentProvider(provider: {
   return `${provider.id}${details ? ` (${details})` : ""}`;
 }
 
-const workspaceSkillOutputSchema = z.object({
-  name: z.string(),
-  description: z.string(),
-  path: z.string(),
-});
-
-const workspaceAgentsFileOutputSchema = z.object({
-  path: z.string(),
-  content: z.string(),
-});
-
-const workspaceLocalAgentOutputSchema = z.object({
-  name: z.string(),
-  description: z.string(),
-  provider: z.string(),
-  model: z.string().optional(),
-  effort: z.string().optional(),
-});
-
 const workspaceLocalAgentProviderOutputSchema = z.object({
   id: z.string(),
   model: z.string().optional(),
   effort: z.string().optional(),
   note: z.string().optional(),
-});
-
-const workspaceAvailableAgentsFileOutputSchema = z.object({
-  path: z.string(),
 });
 
 function sendJsonRpcError(
@@ -538,21 +515,12 @@ function registerMcpSurface(
         root: z.string(),
         mode: z.enum(["checkout", "worktree"]),
         source_root: z.string().optional(),
-        worktree: z
-          .object({
-            path: z.string(),
-            base_ref: z.string(),
-            base_sha: z.string(),
-            dirty_source: z.boolean(),
-            detached: z.boolean(),
-            managed: z.boolean(),
-          })
-          .optional(),
-        agents_files: z.array(workspaceAgentsFileOutputSchema).optional(),
-        available_agents_files: z.array(workspaceAvailableAgentsFileOutputSchema).optional(),
-        skills: z.array(workspaceSkillOutputSchema).optional(),
+        worktree: z.record(z.string(), z.unknown()).optional(),
+        agents_files: z.array(z.unknown()).optional(),
+        available_agents_files: z.array(z.unknown()).optional(),
+        skills: z.array(z.unknown()).optional(),
         agent_providers: z.array(workspaceLocalAgentProviderOutputSchema).optional(),
-        agents: z.array(workspaceLocalAgentOutputSchema).optional(),
+        agents: z.array(z.unknown()).optional(),
         skill_diagnostics: z.array(z.unknown()).optional(),
         review: z.object({
           available: z.boolean(),

@@ -52,7 +52,7 @@ test("tool surfaces expose the expected host-facing tools", async (t) => {
     },
     {
       surface: "codex",
-      expected: ["open_workspace", "read", "read_many", "apply_patch", "exec_command", "write_stdin", "process_status", "list_processes", "show_changes"],
+      expected: ["open_workspace", "read", "read_many", "list_directory", "search_text", "apply_patch", "exec_command", "write_stdin", "process_status", "list_processes", "show_changes"],
     },
   ];
 

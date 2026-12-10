@@ -9,7 +9,6 @@ import {
   SHELL_TOOL_ANNOTATIONS,
   WRITE_TOOL_ANNOTATIONS,
   toolNames,
-  workspaceIdDescription,
   type ToolInstructionContext,
   type ToolRegistrationContext,
 } from "./types.js";
@@ -36,7 +35,7 @@ export function registerClaudeTools(context: ToolRegistrationContext): void {
   registerShellTool(context);
 }
 
-const CLAUDE_SHELL_DESCRIPTION = "Run a shell command in the selected workspace using the operating-system permissions of the DevSpace process. The command itself determines what files, processes, or network resources it uses.";
+const CLAUDE_SHELL_DESCRIPTION = "Run a shell command in the workspace.";
 
 function registerClaudeMutationTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces } = context;
@@ -45,13 +44,11 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
     toolNames.write,
     {
       title: "Save file",
-      description: "Save complete content to a workspace file, creating the file when needed and replacing its prior content when it already exists.",
+      description: "Create or overwrite a workspace file with complete content.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        path: z
-          .string()
-          .describe("File path to write, relative to the workspace root."),
-        content: z.string().describe("Complete new file content."),
+        workspace_id: z.string(),
+        path: z.string().describe("Relative file path."),
+        content: z.string(),
       },
       outputSchema: resultOutputSchema(),
       annotations: WRITE_TOOL_ANNOTATIONS,
@@ -99,22 +96,15 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
     toolNames.edit,
     {
       title: "Edit file",
-      description:
-        "Edit one file in a workspace by replacing exact text blocks. Each old_text must match a unique, non-overlapping region of the original file.",
+      description: "Replace exact unique text blocks in a workspace file.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        path: z
-          .string()
-          .describe("File path to edit, relative to the workspace root."),
+        workspace_id: z.string(),
+        path: z.string().describe("Relative file path."),
         edits: z
           .array(
             z.object({
-              old_text: z
-                .string()
-                .describe(
-                  "Exact text to replace. Must match uniquely in the original file.",
-                ),
-              new_text: z.string().describe("Replacement text."),
+              old_text: z.string().describe("Unique text to replace."),
+              new_text: z.string(),
             }),
           )
           .min(1),
@@ -188,22 +178,18 @@ function registerShellTool(context: ToolRegistrationContext): void {
       title: "Run workspace command",
       description: CLAUDE_SHELL_DESCRIPTION,
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        command: z
-          .string()
-          .describe("Command line to run in the selected workspace."),
+        workspace_id: z.string(),
+        command: z.string(),
         working_directory: z
           .string()
           .optional()
-          .describe(
-            "Optional working directory relative to the workspace root. Defaults to the workspace root.",
-          ),
+          .describe("Relative cwd."),
         timeout: z
           .number()
           .positive()
           .max(300)
           .optional()
-          .describe("Timeout in seconds. Defaults to 30, max 300."),
+          .describe("Timeout seconds (default 30, max 300)."),
       },
       outputSchema: resultOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,

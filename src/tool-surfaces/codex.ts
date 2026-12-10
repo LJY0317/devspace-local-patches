@@ -2,6 +2,13 @@ import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
+  listWorkspaceDirectory,
+  MAX_DIRECTORY_ENTRIES,
+  MAX_SEARCH_QUERY_CHARS,
+  MAX_SEARCH_RESULTS,
+  searchWorkspaceText,
+} from "../exploration.js";
+import {
   MAX_PROCESS_YIELD_MS,
   type ProcessOperationStatus,
   type ProcessSnapshot,
@@ -10,6 +17,7 @@ import { pollProcessSession } from "../process-polling.js";
 import { requestTrace } from "../logger.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
+  READ_ONLY_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
   toolNames,
   type ToolLogFields,
@@ -30,7 +38,7 @@ function uuidString() {
   return z.string().refine((value) => UUID_RE.test(value), "Invalid UUID");
 }
 
-const CODEX_INSTRUCTIONS = `Follow instructions from ${toolNames.openWorkspace}. Use ${toolNames.readMany} only for 2-8 already-known independent paths; use ${toolNames.read} when one result determines the next. Batch related read-only shell inspections, not unrelated writes. For exec_command calls that may change state or outlive one response, set operation_id first. After an uncertain response, check process_status before starting another command.`;
+const CODEX_INSTRUCTIONS = `Follow instructions from ${toolNames.openWorkspace}. Use ${toolNames.listDirectory} and ${toolNames.searchText} to locate files before reading. Use ${toolNames.readMany} only for 2-8 already-known independent paths; use ${toolNames.read} when one result determines the next. Batch related read-only shell inspections, not unrelated writes. For exec_command calls that may change state or outlive one response, set operation_id first. After an uncertain response, check process_status before starting another command.`;
 
 export function codexInstructions(): string {
   return CODEX_INSTRUCTIONS;
@@ -43,9 +51,128 @@ export function registerCodexTools(context: ToolRegistrationContext): void {
 }
 
 const CODEX_REGISTRATIONS: readonly CodexRegistration[] = [
+  registerCodexExplorationTools,
   registerApplyPatchTool,
   registerCodexProcessTools,
 ];
+
+function registerCodexExplorationTools(context: ToolRegistrationContext): void {
+  const { server, config, workspaces } = context;
+
+  server.registerTool(
+    toolNames.listDirectory,
+    {
+      title: "List directory",
+      description: "List bounded entries in a relative workspace directory.",
+      inputSchema: {
+        workspace_id: z.string(),
+        path: z.string().optional().describe("Relative dir."),
+        limit: z.number().int().min(1).max(MAX_DIRECTORY_ENTRIES).optional(),
+      },
+      outputSchema: resultOutputSchema({
+        path: z.string(),
+        entries: z.array(z.unknown()),
+        has_more: z.boolean(),
+      }),
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ workspace_id, path, limit }) => {
+      const startedAt = performance.now();
+      const listing = await runLoggedToolOperation(
+        config,
+        { tool: toolNames.listDirectory, workspaceId: workspace_id, path },
+        startedAt,
+        async () => {
+          const workspace = await workspaces.getWorkspace(workspace_id);
+          return listWorkspaceDirectory(workspaces, workspace, { path, limit });
+        },
+      );
+
+      const lines = listing.entries.map((entry) =>
+        entry.kind === "directory" ? `${entry.name}/` : entry.name,
+      );
+      const header = `Directory ${listing.path} (${listing.entries.length} entries${listing.hasMore ? ", truncated" : ""})`;
+      const result = lines.length > 0 ? `${header}\n${lines.join("\n")}` : `${header}\n(empty)`;
+
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          path: listing.path,
+          entries: listing.entries,
+          has_more: listing.hasMore,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    toolNames.searchText,
+    {
+      title: "Search text",
+      description: "Search bounded text recursively in a workspace (skips build/vendor dirs and symlinks).",
+      inputSchema: {
+        workspace_id: z.string(),
+        query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
+        path: z.string().optional().describe("Relative path."),
+        case_sensitive: z.boolean().optional(),
+        max_results: z.number().int().min(1).max(MAX_SEARCH_RESULTS).optional(),
+      },
+      outputSchema: resultOutputSchema({
+        path: z.string(),
+        matches: z.array(z.unknown()),
+        files_scanned: z.number(),
+        bytes_scanned: z.number(),
+        binary_files_skipped: z.number(),
+        oversized_files_skipped: z.number(),
+        has_more: z.boolean(),
+        scan_complete: z.boolean(),
+      }),
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ workspace_id, query, path, case_sensitive, max_results }) => {
+      const startedAt = performance.now();
+      const search = await runLoggedToolOperation(
+        config,
+        { tool: toolNames.searchText, workspaceId: workspace_id, path },
+        startedAt,
+        async () => {
+          const workspace = await workspaces.getWorkspace(workspace_id);
+          return searchWorkspaceText(workspaces, workspace, {
+            query,
+            path,
+            caseSensitive: case_sensitive,
+            maxResults: max_results,
+          });
+        },
+      );
+
+      const status = search.hasMore
+        ? ", truncated"
+        : search.scanComplete
+          ? ""
+          : ", incomplete scan";
+      const header = `Search in ${search.path}: ${search.matches.length} match(es) across ${search.filesScanned} file(s)${status}`;
+      const lines = search.matches.map((match) => `${match.path}:${match.line}: ${match.preview}`);
+      const result = lines.length > 0 ? `${header}\n${lines.join("\n")}` : header;
+
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          path: search.path,
+          matches: search.matches,
+          files_scanned: search.filesScanned,
+          bytes_scanned: search.bytesScanned,
+          binary_files_skipped: search.binaryFilesSkipped,
+          oversized_files_skipped: search.oversizedFilesSkipped,
+          has_more: search.hasMore,
+          scan_complete: search.scanComplete,
+        },
+      };
+    },
+  );
+}
 
 function processResult(snapshot: ProcessSnapshot): string {
   const status = snapshot.running
@@ -114,13 +241,7 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
       outputSchema: resultOutputSchema({
         additions: z.number(),
         removals: z.number(),
-        files: z.array(
-          z.object({
-            path: z.string(),
-            previous_path: z.string().optional(),
-            operation: z.enum(["add", "update", "delete", "move"]),
-          }),
-        ),
+        files: z.array(z.unknown()),
       }),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
@@ -373,12 +494,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         operation_id: uuidString(),
       },
       outputSchema: processStatusOutputSchema(),
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, operation_id }) => {
       const startedAt = performance.now();
@@ -409,12 +525,11 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       },
       outputSchema: resultOutputSchema({
         observation: z.literal("registry"),
-        capacity: z.object({ unresolved_count: z.number(), terminal_count: z.number(),
-          unresolved_limit: z.number(), terminal_limit: z.number() }),
-        processes: z.array(z.object(processEntryOutputSchema())),
+        capacity: z.record(z.string(), z.unknown()),
+        processes: z.array(z.unknown()),
         next_after_session_id: z.number().nullable(),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, after_session_id, limit, include_completed }) => {
       const startedAt = performance.now();
@@ -444,32 +559,6 @@ function processStatusOutputSchema(): z.ZodRawShape {
     session_id: z.number(),
     pid: z.number().optional(),
     process_start_identity: z.string().optional(),
-    state: z.enum([
-      "starting",
-      "running",
-      "shutdown_requested",
-      "exited",
-      "signaled",
-      "spawn_failed",
-      "unknown",
-    ]),
-    liveness: z.enum(["alive", "not_running", "pid_reused", "unknown"]),
-    io_available: z.boolean(),
-    started_at: z.string(),
-    updated_at: z.string(),
-    ended_at: z.string().optional(),
-    exit_code: z.number().optional(),
-    signal: z.string().optional(),
-  })!;
-}
-
-function processEntryOutputSchema(): z.ZodRawShape {
-  return {
-    operation_id: z.string(),
-    server_instance_id: z.string(),
-    session_id: z.number(),
-    pid: z.number().optional(),
-    process_start_identity: z.string().optional(),
     state: z.string(),
     liveness: z.string(),
     io_available: z.boolean(),
@@ -478,7 +567,7 @@ function processEntryOutputSchema(): z.ZodRawShape {
     ended_at: z.string().optional(),
     exit_code: z.number().optional(),
     signal: z.string().optional(),
-  };
+  })!;
 }
 
 function processStatusToolResponse(status: ProcessOperationStatus) {
