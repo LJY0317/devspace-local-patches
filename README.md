@@ -126,7 +126,7 @@ devspace agents wait <id> <id>
   the orchestrator write a small, resumable script with `agent()`,
   `parallel()`, `pipeline()`, and `phase()` instead of prompting step by step.
 
-## Use It from ChatGPT, Claude, and Other MCP Hosts
+## Use It from ChatGPT, Claude, Gemini, and Other MCP Hosts
 
 Start a tunnel (Cloudflare Tunnel, ngrok, Pinggy, Tailscale Funnel, or your
 own HTTPS reverse proxy) to `http://127.0.0.1:7676`, run `devspace serve`, and
@@ -136,10 +136,30 @@ add the public `/mcp` URL as a connector in your host:
 https://your-tunnel-host.example.com/mcp
 ```
 
-When the host connects, DevSpace opens an Owner password approval page. The
-password is stored in `~/.devspace/auth.json`; keep it private. The `/mcp`
-endpoint serves the 2026-07-28 protocol and older 2025-era clients without any
-configuration.
+Choose OAuth when the host offers an authentication option. When the host
+connects, DevSpace opens an Owner password approval page. The password is
+stored in `~/.devspace/auth.json`; keep it private. On macOS, copy it without
+printing it using `jq -r '.ownerToken' ~/.devspace/auth.json | pbcopy`.
+
+For Gemini's custom MCP apps, preserve the existing entries in
+`oauth.allowedRedirectHosts` in `~/.devspace/config.jsonc` and add the exact
+Google callback hosts needed by [Google's OAuth integration guide](https://developers.google.com/connected-apps/mcp/oauth):
+`oauth-redirect.googleusercontent.com`,
+`oauth-redirect-sandbox.googleusercontent.com`, and
+`oauth-redirect-test.googleusercontent.com`. Dynamic registration may contain
+multiple redirect URIs, so allowing only the visible production callback
+may still result in a registration rejection. Restart the existing DevSpace
+service when idle and retry the connection; leave Client ID and Client Secret
+blank for dynamic registration. Existing approved OAuth clients do not need
+re-registration. Host availability and end-to-end tool compatibility depend
+on the client; successful registration alone does not prove the full flow.
+
+Persistent server settings live in `config.jsonc`: use `tools.mode` for an
+optional tool-surface override, `server.trustProxy` for the reverse proxy,
+and `logging.format` for log formatting. Leave `tools.mode` unset for host
+detection; unknown hosts receive the Claude surface by default. If a service
+manager already runs DevSpace, use that service lifecycle rather than
+starting a second server.
 
 Once connected, the host can open one of your allowed project folders as a
 workspace and:
