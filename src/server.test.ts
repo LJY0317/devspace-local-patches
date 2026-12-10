@@ -1154,7 +1154,7 @@ test("HTTP endpoint serves modern MCP and stateless legacy clients", async (t) =
   assert.match(await legacyTools.text(), /"open_workspace"/);
 });
 
-test("HTTP request context logs keyed host identity candidates without raw identity values", async (t) => {
+test("HTTP tool trace logs opaque conversation scope without raw identity values or mcp_request_context", async (t) => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => lines.push(line));
   const { root, localBaseUrl, accessToken } = await httpServerFixture(
@@ -1181,11 +1181,10 @@ test("HTTP request context logs keyed host identity candidates without raw ident
     try { return [JSON.parse(line) as Record<string, unknown>]; }
     catch { return []; }
   });
-  const context = entries.find((entry) => entry.event === "mcp_request_context");
-  assert.ok(context);
-  assert.equal(typeof context.conversationScopeFingerprint, "string");
-  assert.equal(typeof context.oauthClientFingerprint, "string");
-  assert.equal(context.diagnosticSchemaRevision, "2026-10-11-classified-failure-v2");
+  assert.equal(entries.some((entry) => entry.event === "mcp_request_context"), false);
+  const started = entries.find((entry) => entry.event === "tool_started");
+  assert.ok(started);
+  assert.equal(typeof started.conversationScopeFingerprint, "string");
   assert.equal(lines.join("\n").includes(rawAccount), false);
   assert.equal(lines.join("\n").includes("identity-http-session"), false);
 });

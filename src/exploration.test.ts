@@ -168,3 +168,38 @@ test("search_text matches with case sensitivity, skips vendor/binary/symlinks, a
   assert.equal(boundedData.has_more, true);
   assert.equal(boundedData.scan_complete, false);
 });
+
+test("read_many returns structured per-file results, classifies errors, and enforces byte and line budgets up to 20 files", async (t) => {
+  const { project, client, workspaceId } = await setupCodexClient(t);
+  await writeFile(join(project, "one.txt"), "alpha\nbeta\n");
+  await writeFile(join(project, "two.txt"), "gamma\n");
+
+  const response = await client.callTool({
+    name: "read_many",
+    arguments: {
+      workspace_id: workspaceId,
+      reads: [
+        { path: "missing.txt" },
+        { path: "one.txt", limit: 2 },
+        { path: "two.txt" },
+      ],
+      max_total_lines: 2,
+    },
+  });
+
+  const data = response.structuredContent as {
+    result: string;
+    files: Array<{ path: string; status: string; content: string; error?: { code: string; message: string } }>;
+    bytes_returned: number;
+    budget_exhausted: boolean;
+  };
+  assert.equal(data.files.length, 3);
+  assert.equal(data.files[0]?.status, "error");
+  assert.equal(data.files[0]?.error?.code, "not_found");
+  assert.equal(data.files[1]?.status, "ok");
+  assert.match(data.files[1]?.content ?? "", /alpha/);
+  assert.equal(data.files[2]?.status, "skipped");
+  assert.equal(data.files[2]?.error?.code, "batch_budget_exhausted");
+  assert.equal(data.budget_exhausted, true);
+  assert.ok(data.bytes_returned > 0);
+});

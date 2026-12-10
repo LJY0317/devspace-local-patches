@@ -24,7 +24,6 @@ import {
   type ToolRegistrationContext,
 } from "./types.js";
 import {
-  logProcessSnapshot,
   resultOutputSchema,
   runLoggedToolOperation,
   textBlock,
@@ -38,7 +37,7 @@ function uuidString() {
   return z.string().refine((value) => UUID_RE.test(value), "Invalid UUID");
 }
 
-const CODEX_INSTRUCTIONS = `Follow instructions from ${toolNames.openWorkspace}. Use ${toolNames.listDirectory} and ${toolNames.searchText} to locate files before reading. Use ${toolNames.readMany} only for 2-8 already-known independent paths; use ${toolNames.read} when one result determines the next. Batch related read-only shell inspections, not unrelated writes. For exec_command calls that may change state or outlive one response, set operation_id first. After an uncertain response, check process_status before starting another command.`;
+const CODEX_INSTRUCTIONS = `Use ${toolNames.listDirectory} and ${toolNames.searchText} to locate files before reading. For exec_command calls that may change state or outlive one response, set operation_id first; after an uncertain response, check process_status before retrying.`;
 
 export function codexInstructions(): string {
   return CODEX_INSTRUCTIONS;
@@ -110,7 +109,7 @@ function registerCodexExplorationTools(context: ToolRegistrationContext): void {
     toolNames.searchText,
     {
       title: "Search text",
-      description: "Search bounded text recursively in a workspace (skips build/vendor dirs and symlinks).",
+      description: "Search bounded text recursively in a workspace.",
       inputSchema: {
         workspace_id: z.string(),
         query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
@@ -287,8 +286,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     "exec_command",
     {
       title: "Run command",
-      description:
-        "Run a shell command; returns on exit or session_id for write_stdin.",
+      description: "Run a shell command; returns output or session_id.",
       inputSchema: {
         workspace_id: z.string(),
         cmd: z.string().min(1),
@@ -386,12 +384,6 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         processLogFields,
       );
 
-      logProcessSnapshot(config, {
-        tool: "exec_command",
-        workspaceId,
-        snapshot,
-      });
-
       return processToolResponse(snapshot);
     },
   );
@@ -400,8 +392,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     "write_stdin",
     {
       title: "Continue process",
-      description:
-        "Poll or send input (\\u0003 interrupts) to a session, or resize PTY.",
+      description: "Poll, write input (\\u0003 interrupts), or resize PTY.",
       inputSchema: {
         workspace_id: z.string(),
         session_id: z.number(),
@@ -467,18 +458,13 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
               sendNotification: extra.sendNotification },
           );
         },
-        (result) => processLogFields(result.snapshot),
+        (result) => ({
+          ...processLogFields(result.snapshot),
+          pollMode: result.mode,
+          progressHeartbeats: result.progressHeartbeats,
+        }),
       );
       const snapshot = pollResult.snapshot;
-
-      logProcessSnapshot(config, {
-        tool: "write_stdin",
-        workspaceId,
-        snapshot,
-        pollMode: pollResult.mode,
-        progressHeartbeats: pollResult.progressHeartbeats,
-      });
-
       return processToolResponse(snapshot);
     },
   );
@@ -487,8 +473,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     "process_status",
     {
       title: "Process status",
-      description:
-        "Query operation_id without starting/stopping. io_available=true allows write_stdin.",
+      description: "Query operation_id without starting or stopping it.",
       inputSchema: {
         workspace_id: z.string(),
         operation_id: uuidString(),
@@ -596,7 +581,7 @@ function processStatusToolResponse(status: ProcessOperationStatus) {
   };
 }
 
-export function processLogFields<T extends Pick<ProcessSnapshot, "sessionId" | "running" | "exitCode" | "signal">>(
+export function processLogFields<T extends Pick<ProcessSnapshot, "operationId" | "pid" | "sessionId" | "running" | "exitCode" | "signal" | "outputTruncated">>(
   result: T,
 ): Partial<ToolLogFields> {
   const success = result.running || (!result.signal && result.exitCode === 0);
@@ -606,9 +591,12 @@ export function processLogFields<T extends Pick<ProcessSnapshot, "sessionId" | "
     : `Process exited with code ${result.exitCode ?? "unknown"}.`;
 
   return {
+    operationId: result.operationId,
+    pid: result.pid,
     sessionId: result.sessionId,
     running: result.running,
     exitCode: result.exitCode,
+    outputTruncated: result.outputTruncated,
     success,
     ...optionalFields(success ? undefined : { error: termination }),
   };

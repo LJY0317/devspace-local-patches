@@ -21,13 +21,11 @@ import {
   textBlock,
 } from "./shared.js";
 
-const CLAUDE_INSTRUCTIONS = `Use ${toolNames.readMany} only for 2-8 already-known independent paths; use ${toolNames.read} when one result determines what to inspect next.`;
-
 export function claudeInstructions({
   agents,
   skills,
 }: ToolInstructionContext): string {
-  return `${agents}${skills}${CLAUDE_INSTRUCTIONS}`;
+  return `${agents}${skills}`.trim();
 }
 
 export function registerClaudeTools(context: ToolRegistrationContext): void {

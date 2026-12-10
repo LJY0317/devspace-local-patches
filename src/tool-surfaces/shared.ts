@@ -1,7 +1,7 @@
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
 import type { McpConfig } from "../config.js";
-import type { ProcessLifecycleEvent, ProcessSnapshot } from "../process-sessions.js";
+import type { ProcessLifecycleEvent } from "../process-sessions.js";
 import {
   WORKSPACE_APP_URI,
   type DiffStats,
@@ -48,37 +48,6 @@ export function logToolCall(config: McpConfig, fields: ToolLogFields): void {
       config.logging.shellCommands && command
         ? commandPreview(command)
         : undefined,
-  });
-}
-
-export function logProcessSnapshot(
-  config: Pick<McpConfig, "logging">,
-  fields: {
-    tool: string;
-    workspaceId: string;
-    snapshot: ProcessSnapshot;
-    pollMode?: "single" | "progress";
-    progressHeartbeats?: number;
-  },
-): void {
-  if (!config.logging.toolCalls) return;
-
-  const { snapshot } = fields;
-  logEvent(config.logging, "info", "process_snapshot", {
-    tool: fields.tool,
-    workspaceId: fields.workspaceId,
-    operationId: snapshot.operationId,
-    serverInstanceId: snapshot.serverInstanceId,
-    sessionId: snapshot.sessionId,
-    pid: snapshot.pid,
-    processStartIdentity: snapshot.processStartIdentity,
-    processRunning: snapshot.running,
-    processWallTimeMs: snapshot.wallTimeMs,
-    exitCode: snapshot.exitCode,
-    signal: snapshot.signal,
-    outputTruncated: snapshot.outputTruncated,
-    pollMode: fields.pollMode,
-    progressHeartbeats: fields.progressHeartbeats,
   });
 }
 
@@ -134,14 +103,6 @@ export async function runLoggedToolOperation<T>(
 
 export function contentText(content: ToolContent[]): string {
   return content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
-}
-
-function toolErrorPreview(content: ToolContent[]): string | undefined {
-  const text = contentText(content).replace(/\s+/g, " ").trim();
-
-  if (!text) return undefined;
-
-  return text.length > 240 ? `${text.slice(0, 237)}...` : text;
 }
 
 export function logFailedToolResponse(

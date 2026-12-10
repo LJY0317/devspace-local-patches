@@ -5,13 +5,12 @@ import {
   diagnosticSerializedBytes,
   logEvent,
   opaqueFingerprint,
-  privateFingerprint,
   requestTrace,
   rpcIdFingerprint,
   traceTool,
   type LoggingConfig,
 } from "./logger.js";
-import { logProcessLifecycle, logProcessSnapshot } from "./tool-surfaces/shared.js";
+import { logProcessLifecycle, logToolCall } from "./tool-surfaces/shared.js";
 
 test("concurrent tool logs retain HTTP identity without exposing raw RPC IDs", async (t) => {
   const lines: string[] = [];
@@ -65,44 +64,41 @@ test("tool workload diagnostics record only request/result byte sizes and trunca
   assert.equal(joined.includes("private structured result"), false);
 });
 
-test("process snapshot logs retain request identity and expose timing without process output", async (t) => {
+test("process tool_call logs retain request identity and process metadata without process output", async (t) => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => lines.push(line));
   const logging: LoggingConfig = { level: "info", format: "json", requests: true, toolCalls: true, assets: false, shellCommands: false, trustProxy: false };
 
   await requestTrace.run({ requestId: "request-process", logging, rpcId: "rpc-fingerprint" }, async () => {
-    logProcessSnapshot({ logging }, {
+    logToolCall({ logging } as Parameters<typeof logToolCall>[0], {
       tool: "exec_command",
       workspaceId: "workspace-1",
-      snapshot: {
-        operationId: "operation-test",
-        serverInstanceId: "server-test",
-        pid: 12345,
-        processStartIdentity: "darwin:test-start",
-        output: "must-not-be-logged",
-        outputTruncated: false,
-        running: false,
-        exitCode: 0,
-        wallTimeMs: 37,
-      },
+      operationId: "operation-test",
+      pid: 12345,
+      running: false,
+      exitCode: 0,
+      outputTruncated: false,
+      pollMode: "progress",
+      progressHeartbeats: 1,
+      success: true,
+      durationMs: 37,
     });
   });
 
   assert.equal(lines.length, 1);
   const entry = JSON.parse(lines[0]);
-  assert.equal(entry.event, "process_snapshot");
+  assert.equal(entry.event, "tool_call");
   assert.equal(entry.requestId, "request-process");
   assert.equal(entry.rpcId, "rpc-fingerprint");
   assert.equal(entry.tool, "exec_command");
   assert.equal(entry.workspaceId, "workspace-1");
   assert.equal(entry.operationId, "operation-test");
-  assert.equal(entry.serverInstanceId, "server-test");
   assert.equal(entry.pid, 12345);
-  assert.equal(entry.processStartIdentity, "darwin:test-start");
-  assert.equal(entry.processWallTimeMs, 37);
-  assert.equal(entry.processRunning, false);
+  assert.equal(entry.durationMs, 37);
+  assert.equal(entry.running, false);
   assert.equal(entry.exitCode, 0);
-  assert.equal(lines[0].includes("must-not-be-logged"), false);
+  assert.equal(entry.pollMode, "progress");
+  assert.equal(entry.progressHeartbeats, 1);
 });
 
 test("async process lifecycle logs keep explicit originating request identity", (t) => {
@@ -231,11 +227,3 @@ test("tool failure classification cannot execute user-supplied exception getters
   })), "unknown");
 });
 
-test("private fingerprints are keyed and do not expose the source identifier", () => {
-  const first = privateFingerprint("oauth-client-private", "secret-a");
-  assert.equal(first?.length, 24);
-  assert.equal(first, privateFingerprint("oauth-client-private", "secret-a"));
-  assert.notEqual(first, privateFingerprint("oauth-client-private", "secret-b"));
-  assert.notEqual(first, privateFingerprint("oauth-client-other", "secret-a"));
-  assert.equal(String(first).includes("oauth-client-private"), false);
-});

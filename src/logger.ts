@@ -2,7 +2,7 @@ import { isJsonString } from "./json-value.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import type { Request } from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname } from "node:path";
@@ -32,8 +32,6 @@ export function appendLogFile(file: string, line: string, now=Date.now()): void 
   let bytes=lstatSync(file).size;
   for(const old of files){if(now-old.time>LOG_RETENTION.ageMs||bytes+old.bytes>LOG_RETENTION.totalBytes)rmSync(old.path);else bytes+=old.bytes;}
 }
-
-export const DIAGNOSTIC_SCHEMA_REVISION = "2026-10-11-classified-failure-v2";
 
 export const requestTrace = new AsyncLocalStorage<{
   requestId: string;
@@ -104,11 +102,6 @@ function diagnosticResultTruncated(value: unknown): boolean | undefined {
   if (!structured || typeof structured !== "object" || Array.isArray(structured)) return undefined;
   const flag = (structured as Record<string, unknown>).output_truncated;
   return typeof flag === "boolean" ? flag : undefined;
-}
-
-export function privateFingerprint(value: unknown, secret: string): string | undefined {
-  if (typeof value !== "string" || value.length === 0 || secret.length === 0) return undefined;
-  return createHmac("sha256", secret).update(value).digest("hex").slice(0, 24);
 }
 
 export async function traceTool<T>(

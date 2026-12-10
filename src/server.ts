@@ -8,10 +8,8 @@ import type { Server as HttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  DIAGNOSTIC_SCHEMA_REVISION,
   diagnosticToolFailureClass,
   opaqueFingerprint,
-  privateFingerprint,
   requestTrace,
   rpcIdFingerprint,
 } from "./logger.js";
@@ -90,7 +88,6 @@ import {
   workspaceAppDescriptorMeta,
 } from "./tool-surfaces/shared.js";
 import {
-  HOST_FACING_TOOL_CONTRACT_REVISION,
   WORKSPACE_APP_URI,
   toolNames,
   type ToolContent,
@@ -174,9 +171,10 @@ function serverInstructions(
     : "";
 
   const agents = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in available_agents_files, use ${toolNames.read} to inspect that instruction file and follow it. `;
-  const common = `Call ${toolNames.openWorkspace} when starting work in a project folder or isolated worktree without a usable workspace_id, then reuse the returned workspace_id for subsequent operations in that workspace.`;
+  const common = `Call ${toolNames.openWorkspace} once per project or worktree and reuse its workspace_id. Use ${toolNames.readMany} for 2-20 already-known independent files; use ${toolNames.read} when one result determines what to inspect next.`;
+  const surfaceNote = toolSurface.instructions({ agents, skills }).trim();
 
-  return `In ChatGPT Work/Codex, Native models must use host Native work tools, not DevSpace. Use DevSpace for ordinary Chat and Web-backed Work/Codex; tool availability does not determine the route. This is model guidance, not a server-enforced model check. Other hosts keep their own routing. ${common} ${toolSurface.instructions({ agents, skills })}${artifactInstruction}${showChangesInstruction}`;
+  return `${common}${surfaceNote ? ` ${surfaceNote}` : ""}${artifactInstruction}${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -212,6 +210,16 @@ const workspaceLocalAgentProviderOutputSchema = z.object({
   effort: z.string().optional(),
   note: z.string().optional(),
 });
+
+function classifyReadManyError(error: unknown): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT" || /ENOENT|no such file|does not exist/i.test(message)) return "not_found";
+  if (code === "EACCES" || code === "EPERM" || /permission denied/i.test(message)) return "permission_denied";
+  if (/outside|escape|denied|allowed/i.test(message)) return "path_denied";
+  if (/binary/i.test(message)) return "binary";
+  return "read_failed";
+}
 
 function sendJsonRpcError(
   res: Response,
@@ -814,7 +822,7 @@ function registerMcpSurface(
     {
       title: "Read files",
       description:
-        "Read 1-8 independent files with line budgets.",
+        "Read 1-20 independent files with line and byte budgets.",
       inputSchema: {
         workspace_id: z.string(),
         reads: z
@@ -839,7 +847,7 @@ function registerMcpSurface(
               .optional(),
           }))
           .min(1)
-          .max(8),
+          .max(20),
         max_total_lines: z
           .number()
           .int()
@@ -847,7 +855,11 @@ function registerMcpSurface(
           .max(1_200)
           .optional(),
       },
-      outputSchema: resultOutputSchema(),
+      outputSchema: resultOutputSchema({
+        files: z.array(z.unknown()),
+        bytes_returned: z.number(),
+        budget_exhausted: z.boolean(),
+      }),
       annotations: { readOnlyHint: true },
     },
     async ({ workspace_id, reads, max_total_lines }) => {
@@ -855,13 +867,30 @@ function registerMcpSurface(
       const workspaceId = workspace_id;
       const workspace = await workspaces.getWorkspace(workspaceId);
       let remainingLines = max_total_lines ?? 800;
+      let remainingBytes = 512 * 1024;
+      let bytesReturned = 0;
+      let budgetExhausted = false;
       const sections: string[] = [];
+      const files: Array<{
+        path: string;
+        status: "ok" | "error" | "skipped";
+        content: string;
+        error?: { code: string; message: string };
+      }> = [];
 
       for (const input of reads) {
-        if (remainingLines <= 0) {
+        if (remainingLines <= 0 || remainingBytes <= 0) {
+          budgetExhausted = true;
+          const message = "Batch budget exhausted; request this file separately.";
           sections.push(
-            `===== ${input.path} =====\nERROR: skipped because the read_many total line budget was exhausted.`,
+            `===== ${input.path} =====\nERROR: ${message}`,
           );
+          files.push({
+            path: input.path,
+            status: "skipped",
+            content: "",
+            error: { code: "batch_budget_exhausted", message },
+          });
           continue;
         }
 
@@ -880,24 +909,66 @@ function registerMcpSurface(
           const text = contentText(response.content);
 
           if (response.isError) {
+            const message = text || "read failed";
             sections.push(`===== ${input.path} =====\nERROR: ${text || "read failed"}`);
+            files.push({
+              path: input.path,
+              status: "error",
+              content: "",
+              error: { code: classifyReadManyError(message), message },
+            });
             continue;
           }
 
           if (!text && response.content.some((item) => item.type === "image")) {
+            const message = "read_many is text-oriented; use read for image content.";
             sections.push(
-              `===== ${input.path} =====\nERROR: read_many is text-oriented; use read for image content.`,
+              `===== ${input.path} =====\nERROR: ${message}`,
             );
+            files.push({
+              path: input.path,
+              status: "error",
+              content: "",
+              error: { code: "binary", message },
+            });
+            continue;
+          }
+
+          const contentBytes = Buffer.byteLength(text, "utf8");
+          if (contentBytes > remainingBytes) {
+            budgetExhausted = true;
+            const message = "File output exceeds remaining read_many byte budget; read a smaller range.";
+            sections.push(`===== ${input.path} =====\nERROR: ${message}`);
+            files.push({
+              path: input.path,
+              status: "skipped",
+              content: "",
+              error: { code: "batch_budget_exhausted", message },
+            });
             continue;
           }
 
           const returnedLines = text ? text.split("\n").length : 0;
           remainingLines -= Math.min(effectiveLimit, returnedLines);
+          remainingBytes -= contentBytes;
+          bytesReturned += contentBytes;
           sections.push(`===== ${input.path} =====${budgetNote}\n${text}`);
+          files.push({
+            path: input.path,
+            status: "ok",
+            content: text,
+          });
         } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
           sections.push(
-            `===== ${input.path} =====\nERROR: ${error instanceof Error ? error.message : String(error)}`,
+            `===== ${input.path} =====\nERROR: ${message}`,
           );
+          files.push({
+            path: input.path,
+            status: "error",
+            content: "",
+            error: { code: classifyReadManyError(error), message },
+          });
         }
       }
 
@@ -911,7 +982,12 @@ function registerMcpSurface(
 
       return {
         content: [textBlock(result)],
-        structuredContent: { result },
+        structuredContent: {
+          result,
+          files,
+          bytes_returned: bytesReturned,
+          budget_exhausted: budgetExhausted,
+        },
       };
     },
   );
@@ -936,6 +1012,8 @@ function registerMcpSurface(
         "Show combined diff once after the final edit.",
       inputSchema: {
         workspace_id: z.string(),
+        since: z.enum(["last_shown", "workspace_open"]).optional(),
+        mark_reviewed: z.boolean().optional(),
       },
       outputSchema: resultOutputSchema({
         workspace_id: z.string(),
@@ -944,7 +1022,7 @@ function registerMcpSurface(
       ...workspaceAppDescriptorMeta(config),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspace_id }, { _meta }) => {
+    async ({ workspace_id, since, mark_reviewed }, { _meta }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workspace = await workspaces.getWorkspace(workspaceId);
@@ -962,7 +1040,8 @@ function registerMcpSurface(
         : await reviewCheckpoints.reviewChanges({
             workspaceId,
             root: workspace.root,
-            markReviewed: true,
+            since,
+            markReviewed: mark_reviewed ?? true,
           });
 
       const content = [textBlock(review.result)];
@@ -1485,23 +1564,6 @@ export function createServer(
         mcpSessionFingerprint: opaqueFingerprint(req.header("mcp-session-id")),
       });
     }
-    if (config.logging.requests && req.body?.method === "tools/call") {
-      const meta = req.body?.params?._meta;
-      logEvent(config.logging, "info", "mcp_request_context", {
-        requestId,
-        rpcId: rpcIdFingerprint(req.body?.id),
-        conversationScopeFingerprint: opaqueFingerprint(meta?.["openai/session"]),
-        conversationScopePresent: typeof meta?.["openai/session"] === "string",
-        mcpSessionFingerprint: opaqueFingerprint(req.header("mcp-session-id")),
-        oauthClientFingerprint: privateFingerprint(req.auth?.clientId, config.oauth.ownerToken),
-        diagnosticSchemaRevision: DIAGNOSTIC_SCHEMA_REVISION,
-        serverInstanceId,
-        devspaceVersion: DEVSPACE_VERSION,
-        toolMode: config.toolSurfaceOverride ?? "auto",
-        hostFacingToolContractRevision: HOST_FACING_TOOL_CONTRACT_REVISION,
-      });
-    }
-
     if (!req.auth?.resource || !oauthProvider.isResourceAllowed(req.auth.resource)) {
       sendJsonRpcError(res, 401, -32001, "Unauthorized");
 
