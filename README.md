@@ -73,9 +73,50 @@ credentials.
 
 ## Installation
 
-For this downstream version, build and install the archive from the
-`local-patches` branch as described in [DOWNSTREAM.md](DOWNSTREAM.md).
-The upstream installer below installs upstream DevSpace, not these patches.
+For the patched Local MCP, use a trusted downstream `.tgz` archive or
+[build it from source](DOWNSTREAM.md). Check its SHA-256 against the supplied
+checksum. The npm name and version alone cannot distinguish this build from
+upstream. Use Node.js >=22.19 and <27 with npm, network access and Git Bash
+on native Windows. Installing the archive needs no pnpm or source checkout.
+
+For a fresh local-only installation, choose an unused directory outside
+your projects. From the folder containing the archive, substitute its actual
+filename below. If DevSpace already serves another client, inspect its
+configuration and installation before making changes.
+
+~~~sh
+# macOS or Linux
+prefix="$HOME/.devspace-local-app"
+npm install --prefix "$prefix" ./waishnav-devspace-1.1.1.tgz
+# Complete the local configuration below before generating registration
+"$prefix/node_modules/.bin/devspace" local-mcp config
+~~~
+
+~~~powershell
+# Windows PowerShell
+$prefix = Join-Path $HOME '.devspace-local-app'
+npm.cmd install --prefix $prefix .\waishnav-devspace-1.1.1.tgz
+# Complete the local configuration below before generating registration
+& "$prefix\node_modules\.bin\devspace.cmd" local-mcp config
+~~~
+
+Follow [Device-local MCP](#device-local-mcp-downstream) to approve folders,
+register the generated command and read a known file through the client.
+To update, close the local connection, install the new archive into the same
+prefix, regenerate the registration and reconnect.
+
+To remove, disconnect and remove the client entry, then run
+`npm uninstall --prefix "$prefix" @waishnav/devspace` (use `npm.cmd` in
+PowerShell). Check the launcher is gone. Remove the dedicated prefix if it
+contains only this installation's files. Configuration (`~/.devspace`) and
+state (`~/.local/share/devspace`) remain by default. Before deleting saved
+data, check `DEVSPACE_CONFIG_DIR`, `storage.stateDir` and any other Local
+or Remote clients using those locations. Preserve shared data, projects
+and worktrees. Only remove dedicated data with explicit owner approval.
+
+### Upstream installer
+
+The following commands install upstream DevSpace without the local patches.
 
 macOS, Linux, and WSL:
 
