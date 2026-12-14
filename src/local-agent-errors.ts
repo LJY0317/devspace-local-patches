@@ -113,13 +113,13 @@ export class AgentDaemonConfigChangedError extends TaggedError(
   "AgentDaemonConfigChangedError",
 )<AgentDaemonErrorFields & { code: "DAEMON_CONFIG_CHANGED" }>() {}
 
-export class AgentDaemonInvalidRequestError extends TaggedError(
-  "AgentDaemonInvalidRequestError",
-)<AgentDaemonErrorFields & { code: "DAEMON_INVALID_REQUEST" }>() {}
-
 export class AgentDaemonUnauthorizedError extends TaggedError(
   "AgentDaemonUnauthorizedError",
 )<AgentDaemonErrorFields & { code: "DAEMON_UNAUTHORIZED" }>() {}
+
+export class AgentDaemonInvalidRequestError extends TaggedError(
+  "AgentDaemonInvalidRequestError",
+)<AgentDaemonErrorFields & { code: "DAEMON_INVALID_REQUEST" }>() {}
 
 export class AgentDaemonInvalidResponseError extends TaggedError(
   "AgentDaemonInvalidResponseError",
@@ -135,8 +135,8 @@ export type AgentDaemonError =
   | AgentDaemonTimeoutError
   | AgentDaemonProtocolMismatchError
   | AgentDaemonConfigChangedError
-  | AgentDaemonInvalidRequestError
   | AgentDaemonUnauthorizedError
+  | AgentDaemonInvalidRequestError
   | AgentDaemonInvalidResponseError
   | AgentDaemonInternalError;
 
@@ -191,8 +191,8 @@ export function isAgentDaemonError(error: unknown): error is AgentDaemonError {
     || AgentDaemonTimeoutError.is(error)
     || AgentDaemonProtocolMismatchError.is(error)
     || AgentDaemonConfigChangedError.is(error)
-    || AgentDaemonInvalidRequestError.is(error)
     || AgentDaemonUnauthorizedError.is(error)
+    || AgentDaemonInvalidRequestError.is(error)
     || AgentDaemonInvalidResponseError.is(error)
     || AgentDaemonInternalError.is(error);
 }
@@ -220,8 +220,8 @@ export function toAgentErrorPayload(error: LocalAgentError): AgentErrorPayload {
     AgentDaemonTimeoutError: daemonErrorPayload,
     AgentDaemonProtocolMismatchError: daemonErrorPayload,
     AgentDaemonConfigChangedError: daemonErrorPayload,
-    AgentDaemonInvalidRequestError: daemonErrorPayload,
     AgentDaemonUnauthorizedError: daemonErrorPayload,
+    AgentDaemonInvalidRequestError: daemonErrorPayload,
     AgentDaemonInvalidResponseError: daemonErrorPayload,
     AgentDaemonInternalError: daemonErrorPayload,
     AgentStoreError: storeErrorPayload,
@@ -346,15 +346,15 @@ export function agentErrorFromPayload(payload: {
         retryable,
         message: payload.message,
       });
-    case "DAEMON_INVALID_REQUEST":
-      return new AgentDaemonInvalidRequestError({
+    case "DAEMON_UNAUTHORIZED":
+      return new AgentDaemonUnauthorizedError({
         code: payload.code,
         operation: payload.operation ?? "request",
         retryable,
         message: payload.message,
       });
-    case "DAEMON_UNAUTHORIZED":
-      return new AgentDaemonUnauthorizedError({
+    case "DAEMON_INVALID_REQUEST":
+      return new AgentDaemonInvalidRequestError({
         code: payload.code,
         operation: payload.operation ?? "request",
         retryable,

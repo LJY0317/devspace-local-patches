@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   ClaudeLocalAgentDriver,
+  claudeAuthoritySettings,
   type ClaudeQueryLike,
   type ClaudeUserMessage,
 } from "./local-agent-claude.js";
@@ -252,6 +253,44 @@ test("successive turns reuse one Claude query and apply each turn's authority", 
   await runtime.close();
   await runtime.close();
   assert.equal(state.query?.closeCount, 1);
+});
+
+test("authority settings map each write mode to permissions and sandbox", () => {
+  const allowedSettings = claudeAuthoritySettings("/tmp/project", "allowed");
+  // SAFETY: The surrounding checks or construction already match this type.
+  const allowedPermissions = allowedSettings.permissions as JsonObject;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const allowedSandbox = allowedSettings.sandbox as JsonObject;
+  assert.deepEqual(allowedPermissions.deny, []);
+  assert.deepEqual(allowedSandbox.filesystem, {
+    allowWrite: ["/tmp/project"],
+    denyWrite: [],
+  });
+  const readOnlySettings = claudeAuthoritySettings("/tmp/project", "read_only");
+  // SAFETY: The surrounding checks or construction already match this type.
+  const readOnlyPermissions = readOnlySettings.permissions as JsonObject;
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.ok((readOnlyPermissions.deny as string[]).includes("Bash"));
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.ok((readOnlyPermissions.deny as string[]).includes("Edit"));
+
+  // A nested agent or another file tool must not reopen the writes the parent is denied.
+  for (const tool of ["Write", "MultiEdit", "NotebookEdit", "EnterWorktree", "Agent", "Task", "Workflow", "CronCreate", "RemoteTrigger"]) {
+    // SAFETY: The surrounding checks or construction already match this type.
+    assert.ok((readOnlyPermissions.deny as string[]).includes(tool), tool);
+  }
+
+  assert.deepEqual(
+    // SAFETY: The surrounding checks or construction already match this type.
+    ((readOnlySettings.sandbox as JsonObject).filesystem as JsonObject).allowWrite,
+    [],
+  );
+  const fullSettings = claudeAuthoritySettings("/tmp/project", "full_access");
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.deepEqual((fullSettings.sandbox as JsonObject), {
+    enabled: false,
+    allowUnsandboxedCommands: true,
+  });
 });
 
 test("a cold runtime resumes its provider session", async () => {

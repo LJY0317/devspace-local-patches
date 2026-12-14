@@ -254,6 +254,13 @@ does not start an HTTP listener, and does not expose the remote-only web cards
 or incoming remote artifact downloads. Files and shell tools run under your OS
 user's permissions; allowed roots govern workspace admission, not a shell sandbox.
 
+Local stdio selects its tools before the client connects. Keep the default
+for `bash`, `write` and `edit`, or add `"tools": { "mode": "codex" }` at the
+top level of `config.jsonc` for `exec_command`, `apply_patch` and process
+controls. Reconnect after changing this setting. On native Windows the
+default `bash` tool needs Bash. Codex-mode `exec_command` uses the Windows
+command interpreter by default. Invoke Bash explicitly for Bash syntax.
+
 The remote command remains `devspace serve` with OAuth. Device labels default
 to the computer hostname for Remote; Local has no suffix by default. Set
 `devspace config set deviceName "My laptop"` to choose a friendly name,

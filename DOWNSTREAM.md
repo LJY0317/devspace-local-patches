@@ -5,6 +5,10 @@ source plus local changes. The upstream MIT license and contributor notices rema
 tree. Its last verified upstream base when this independent public history was created was
 `531d3f973f09f7b6b4993c9ff58f80a4514b9ba2` on `upstream/main`.
 
+The current upstream base is `559781284677e5b128aa44a2c95f8bdb0c72b7c0` (v1.1.1).
+Both Claude and Codex tool surfaces come from upstream. The fork retains upstream
+agent write-mode handling and workspace checks when listing agents.
+
 The local changes add device-local stdio MCP, configurable device display names, and OAuth host interoperability, in addition to managed worktree ownership, restart-safe process provenance,
 bounded command and read behavior, capability-gated progress, privacy-safe request and
 incident diagnostics, and timer-driven idle lifecycle. Diagnostic evidence is generated

@@ -59,16 +59,6 @@ export interface ReviewCheckpointManager {
 
 const REVIEW_REF_PREFIX = "refs/devspace/review";
 
-function assertWorkspaceRoot(
-  state: WorkspaceReviewState | undefined,
-  workspaceId: string,
-  root: string,
-): void {
-  if (state && state.root !== root) {
-    throw new Error(`Review checkpoint workspace root mismatch for ${workspaceId}.`);
-  }
-}
-
 export function createReviewCheckpointManager(): ReviewCheckpointManager {
   const states = new Map<string, WorkspaceReviewState>();
   const initializations = new Map<string, Promise<void>>();
@@ -231,6 +221,16 @@ export async function readReviewRef(root: string, reviewRef: string): Promise<Re
   }
 
   return readReviewCommit(eligibility.gitRoot, commit);
+}
+
+function assertWorkspaceRoot(
+  state: WorkspaceReviewState | undefined,
+  workspaceId: string,
+  root: string,
+): void {
+  if (state && state.root !== root) {
+    throw new Error(`Review checkpoint workspace root mismatch for ${workspaceId}.`);
+  }
 }
 
 async function initializeWorkspaceState(

@@ -132,7 +132,6 @@ test("worktree opens require Git and create an isolated managed workspace", asyn
 
   const resolvedReadme = await context.registry.resolvePath(opened.workspace, "README.md");
   assert.equal(resolvedReadme, await realpath(join(opened.workspace.root, "README.md")));
-
 });
 
 test("persisted checkout and worktree sessions restore after recreating the registry", async (t) => {
