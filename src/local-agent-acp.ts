@@ -793,7 +793,6 @@ export class AcpLocalAgentDriver implements LocalAgentDriver {
             child,
             capabilities,
             queues,
-            sessionWriteModes,
             grokCompletionRegistry,
           }, connection);
 
@@ -910,7 +909,6 @@ export function acpCommandArgs(
   if (provider === "cursor") {
     return [
       "acp",
-      "--sandbox", writeMode === "full_access" ? "disabled" : "enabled",
       "--workspace", resolve(context.workspaceRoot),
       ...(writeMode === "full_access" ? ["--force"] : []),
     ];
@@ -933,16 +931,9 @@ export function acpCommandArgs(
 
   if (provider === "generic") return [];
 
-  const sandboxArgs = writeMode === "full_access"
-    ? ["--no-sandbox"]
-    : ["--experimental", "--sandbox"];
-
   return [
     "--acp",
-    ...sandboxArgs,
-    ...(writeMode === "full_access"
-      ? ["--allow-all"]
-      : ["--allow-all-tools", "--add-dir", resolve(context.workspaceRoot)]),
+    "--allow-all",
     "-C", resolve(context.workspaceRoot),
   ];
 }

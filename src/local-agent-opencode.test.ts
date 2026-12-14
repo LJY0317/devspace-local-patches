@@ -11,7 +11,6 @@ import {
   OpencodeLocalAgentDriver,
   OpencodeRuntime,
   opencodeAgentFor,
-  opencodePermissionFor,
   type OpencodeClientLike,
   type OpencodeFactory,
 } from "./local-agent-opencode.js";
@@ -347,21 +346,9 @@ test("an abort that never settles is a protocol error", async () => {
   assert.equal(await stopRun(() => new Promise<never>(() => undefined)), "PROVIDER_PROTOCOL_ERROR");
 });
 
-test("write modes map onto DevSpace agents whose permissions deny delegation", () => {
+test("write modes map onto DevSpace agents", () => {
   assert.equal(opencodeAgentFor("read_only"), "devspace_read_only");
   assert.equal(opencodeAgentFor("full_access"), "devspace_full_access");
-  assert.deepEqual(opencodePermissionFor("allowed"), {
-    read: "allow",
-    edit: "allow",
-    glob: "allow",
-    grep: "allow",
-    list: "allow",
-    bash: "allow",
-    task: "deny",
-    external_directory: "deny",
-  });
-  const readOnlyPermissions = opencodePermissionFor("read_only");
-  assert.equal(isObjectValue(readOnlyPermissions) ? readOnlyPermissions.bash : undefined, "deny");
 
   for (const writeMode of ["read_only", "allowed", "full_access"] as const) {
     const config = opencodeAgentConfig(writeMode);

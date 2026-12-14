@@ -390,11 +390,11 @@ test("a second turn on a session with an active turn is rejected", async () => {
 test("each ACP flavor builds its command arguments for the write mode", () => {
   const resolvedProject = resolve("/tmp/project");
   assert.deepEqual(acpCommandArgs("cursor", cachedContext), [
-    "acp", "--sandbox", "enabled", "--workspace", resolvedProject,
+    "acp", "--workspace", resolvedProject,
   ]);
   // `--mode plan` is ignored by cursor-agent acp; read-only is a session mode (see below).
   assert.deepEqual(acpCommandArgs("cursor", { ...cachedContext, writeMode: "read_only" }), [
-    "acp", "--sandbox", "enabled", "--workspace", resolvedProject,
+    "acp", "--workspace", resolvedProject,
   ]);
   assert.deepEqual(acpCommandArgs("grok", {
     ...cachedContext,
@@ -411,13 +411,13 @@ test("each ACP flavor builds its command arguments for the write mode", () => {
     "agent", "--agent-profile", "/tmp/grok-coding-only.md", "--reasoning-effort", "low", "stdio",
   ]);
   assert.deepEqual(acpCommandArgs("copilot", cachedContext), [
-    "--acp", "--experimental", "--sandbox", "--allow-all-tools", "--add-dir", resolvedProject, "-C", resolvedProject,
+    "--acp", "--allow-all", "-C", resolvedProject,
   ]);
   assert.deepEqual(acpCommandArgs("copilot", { ...cachedContext, writeMode: "read_only" }), [
-    "--acp", "--experimental", "--sandbox", "--allow-all-tools", "--add-dir", resolvedProject, "-C", resolvedProject,
+    "--acp", "--allow-all", "-C", resolvedProject,
   ]);
   assert.deepEqual(acpCommandArgs("copilot", { ...cachedContext, writeMode: "full_access" }), [
-    "--acp", "--no-sandbox", "--allow-all", "-C", resolvedProject,
+    "--acp", "--allow-all", "-C", resolvedProject,
   ]);
 });
 

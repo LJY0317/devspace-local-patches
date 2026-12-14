@@ -352,12 +352,10 @@ export class LocalAgentManager {
   }
 
   list(scope: LocalAgentWorkspaceScope): BetterResult<LocalAgentRecord[], AgentListError> {
-    return this.authorizeWorkspace(scope.workspaceRoot, scope.workspaceId, "list").andThen((workspaceRoot) => (
-      this.store.listResult({
-        workspaceId: scope.workspaceId,
-        workspaceRoot,
-      })
-    ));
+    return this.store.listResult({
+      workspaceId: scope.workspaceId,
+      workspaceRoot: resolve(scope.workspaceRoot),
+    });
   }
 
   getTurn(

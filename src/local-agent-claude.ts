@@ -142,16 +142,13 @@ export class ClaudeQueryRuntime implements LocalAgentRuntime {
 
         try {
         if (this.providerSessionId) await callbacks?.onSessionId?.(this.providerSessionId);
-        const flagSettings = claudeAuthoritySettings(input.workspaceRoot, input.writeMode);
-
-        if (input.effort) {
-          Object.assign(flagSettings, {
+        await this.query.applyFlagSettings({
+          ...claudeAuthoritySettings(input.workspaceRoot, input.writeMode),
+          ...optionalFields(input.effort ? {
             alwaysThinkingEnabled: true,
             effortLevel: input.effort,
-          });
-        }
-
-        await this.query.applyFlagSettings(flagSettings);
+          } : undefined),
+        });
         await this.query.setPermissionMode(claudePermissionMode(input.writeMode));
 
         if (input.model && this.query.setModel) await this.query.setModel(input.model);
