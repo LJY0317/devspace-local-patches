@@ -1,7 +1,7 @@
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import { isObjectValue, isJsonString, isJsonNumber, optionalFields } from "./json-value.js";
 import type { WireInput, JsonObject } from "./json-value.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import type { Server as HttpServer } from "node:http";
@@ -513,6 +513,8 @@ function registerMcpSurface(
         mode: z
           .enum(["checkout", "worktree"])
           .optional(),
+        known_instruction_revision: z.string().regex(/^[a-f0-9]{64}$/).optional()
+          .describe("Pass the previous instruction_revision only while its instructions are in context. Changes return fresh instructions."),
         base_ref: z
           .string()
           .optional()
@@ -524,6 +526,8 @@ function registerMcpSurface(
         mode: z.enum(["checkout", "worktree"]),
         source_root: z.string().optional(),
         worktree: z.record(z.string(), z.unknown()).optional(),
+        instruction_revision: z.string(),
+        instructions_unchanged: z.boolean(),
         agents_files: z.array(z.unknown()).optional(),
         available_agents_files: z.array(z.unknown()).optional(),
         skills: z.array(z.unknown()).optional(),
@@ -545,7 +549,7 @@ function registerMcpSurface(
       ...workspaceAppDescriptorMeta(config),
       annotations: { readOnlyHint: true },
     },
-    async ({ path, mode, base_ref }, { _meta }) => {
+    async ({ path, mode, base_ref, known_instruction_revision }, { _meta }) => {
       const startedAt = performance.now();
       const baseRef = base_ref;
 
@@ -554,7 +558,7 @@ function registerMcpSurface(
         agentsFiles,
         availableAgentsFiles,
         workspaceReused,
-        includeBootstrapContext,
+        includeBootstrapContext: initialContext,
       } = await workspaces.openWorkspace(
         { path, mode, baseRef },
         { conversationScopeId: conversationScopeIdFromRequestMeta(_meta) },
@@ -609,17 +613,22 @@ function registerMcpSurface(
         path: formatAgentsPath(file.path, workspace.root),
       }));
 
+      const instructionRevision = createHash("sha256")
+        .update(JSON.stringify([workspace.root, cardAgentsFiles, cardAvailableAgentsFiles, preloadedSubagentInstructions]))
+        .digest("hex");
+      const instructionsUnchanged = instructionRevision === known_instruction_revision;
+      const includeBootstrapContext = initialContext || (known_instruction_revision !== undefined && !instructionsUnchanged);
       const visibleSkills = includeBootstrapContext ? cardSkills : [];
       const visibleAgentProviders = includeBootstrapContext ? cardAgentProviders : [];
       const visibleAgents = includeBootstrapContext ? cardAgents : [];
-      const loadedAgentsFiles = includeBootstrapContext ? cardAgentsFiles : [];
-      const availableAgentsFileOutputs = includeBootstrapContext ? cardAvailableAgentsFiles : [];
+      const loadedAgentsFiles = includeBootstrapContext && !instructionsUnchanged ? cardAgentsFiles : [];
+      const availableAgentsFileOutputs = includeBootstrapContext && !instructionsUnchanged ? cardAvailableAgentsFiles : [];
 
       const cardInstruction = config.skillsEnabled
         ? "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
         : "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file.";
 
-      const workspaceInstruction = workspaceReused
+      const workspaceInstruction = workspaceReused && !includeBootstrapContext
         ? [
             `Workspace already open as ${workspace.id}.`,
             "Continue with this workspace_id.",
@@ -629,7 +638,7 @@ function registerMcpSurface(
           ? "Use this workspace_id for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
           : cardInstruction;
 
-      const instruction = preloadedSubagentInstructions && includeBootstrapContext
+      const instruction = preloadedSubagentInstructions && includeBootstrapContext && !instructionsUnchanged
         ? [
             workspaceInstruction,
             "Subagent workflow instructions:",
@@ -699,7 +708,7 @@ function registerMcpSurface(
             includeBootstrapContext,
             sourceRoot: workspace.sourceRoot,
             worktree: workspace.worktree,
-            agentsFiles: cardAgentsFiles,
+            agentsFiles: instructionsUnchanged ? [] : cardAgentsFiles,
             availableAgentsFiles: cardAvailableAgentsFiles,
             skills: cardSkills,
             agentProviders: cardAgentProviders,
@@ -732,6 +741,8 @@ function registerMcpSurface(
               }
             : undefined,
           review,
+          instruction_revision: instructionRevision,
+          instructions_unchanged: instructionsUnchanged,
           ...optionalFields(includeBootstrapContext ? {
                 agents_files: loadedAgentsFiles,
                 available_agents_files: availableAgentsFileOutputs,

@@ -261,6 +261,14 @@ controls. Reconnect after changing this setting. On native Windows the
 default `bash` tool needs Bash. Codex-mode `exec_command` uses the Windows
 command interpreter by default. Invoke Bash explicitly for Bash syntax.
 
+When reopening a workspace, pass its `instruction_revision` as
+`known_instruction_revision` only if the original instructions are still
+in context. A match returns `instructions_unchanged: true` and omits the
+bodies. A changed revision returns refreshed instructions. For Git review,
+use `show_changes` with `since: "workspace_open"` or the default
+`"last_shown"`. Set `mark_reviewed: false` to inspect without advancing
+the baseline.
+
 The remote command remains `devspace serve` with OAuth. Device labels default
 to the computer hostname for Remote; Local has no suffix by default. Set
 `devspace config set deviceName "My laptop"` to choose a friendly name,

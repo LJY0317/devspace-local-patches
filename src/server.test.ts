@@ -676,6 +676,28 @@ test("workspace activity records turns between review checkpoints", async (t) =>
   assert.equal(listed?.turns, 3);
 });
 
+test("open_workspace refreshes changed instructions even in a reused conversation", async (t) => {
+  const { client, project } = await fixture(t);
+  const file = join(project, "AGENTS.md");
+  await writeFile(file, "First instruction");
+  const first = structuredContent(await callOpen(client, project, "revision"));
+  assert.match(String(first.instruction_revision), /^[a-f0-9]{64}$/);
+  const reopen = async () => structuredContent(await client.callTool({
+    name: "open_workspace",
+    arguments: { path: project, known_instruction_revision: first.instruction_revision },
+    _meta: { "openai/session": "revision" },
+  }));
+  const same = await reopen();
+  assert.equal(same.instructions_unchanged, true);
+  assert.doesNotMatch(JSON.stringify(same), /First instruction/);
+  await writeFile(file, "Updated instruction");
+  const changed = await reopen();
+  assert.equal(changed.workspace_id, first.workspace_id);
+  assert.equal(changed.instructions_unchanged, false);
+  assert.notEqual(changed.instruction_revision, first.instruction_revision);
+  assert.match(JSON.stringify(changed.agents_files), /Updated instruction/);
+});
+
 test("open_workspace keeps lifecycle flags out of model output and preserves complete card metadata", async (t) => {
   const providerNote = "available";
 
