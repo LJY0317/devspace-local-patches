@@ -251,13 +251,15 @@ test("a Windows pseudo-terminal session runs the command", { skip: process.platf
   assert.match(pty.output, /pty-ok/);
 });
 
-test("a pseudo-terminal session reports resized columns", { skip: process.platform === "win32" }, async (t) => {
+test("a pseudo-terminal session reports resized columns", async (t) => {
   const manager = createManager(t);
 
   const pty = await manager.start({
     workspaceId: "workspace-a",
     cwd: process.cwd(),
-    command: `${node} -e "setTimeout(() => console.log('columns:' + process.stdout.columns), 250)"`,
+    command: process.platform === "win32"
+      ? `powershell.exe -NoProfile -Command "[Console]::ReadLine(); Write-Output ('columns:' + [Console]::WindowWidth )"`
+      : `${node} -e "setTimeout(() => console.log('columns:' + process.stdout.columns), 250)"`,
     tty: true,
     columns: 80,
     rows: 24,
@@ -270,6 +272,7 @@ test("a pseudo-terminal session reports resized columns", { skip: process.platfo
   const resizedPty = await manager.write({
     workspaceId: "workspace-a",
     sessionId: pty.sessionId,
+    ...(process.platform === "win32" ? { chars: "ok\r" } : {}),
     columns: 120,
     rows: 30,
     yieldTimeMs: 2_000,

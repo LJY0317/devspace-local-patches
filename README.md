@@ -260,6 +260,9 @@ top level of `config.jsonc` for `exec_command`, `apply_patch` and process
 controls. Reconnect after changing this setting. On native Windows the
 default `bash` tool needs Bash. Codex-mode `exec_command` uses the Windows
 command interpreter by default. Invoke Bash explicitly for Bash syntax.
+For a terminal, set `tty: true` and keep the optional `@lydell/node-pty`
+dependency installed. Set `columns` and `rows` at launch or resize via
+`write_stdin`. Windows terminals use ConPTY.
 
 When reopening a workspace, pass its `instruction_revision` as
 `known_instruction_revision` only if the original instructions are still

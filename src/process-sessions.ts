@@ -407,7 +407,7 @@ export class ProcessSessionManager {
     this.sessionsByOperation.set(session.operationId, session);
 
     try {
-      if (input.tty && process.platform !== "win32") await this.startPty(session, input);
+      if (input.tty) await this.startPty(session, input);
       else await this.startPipe(session, input);
     } catch (error) {
       this.removeSession(session.id);
@@ -650,7 +650,6 @@ export class ProcessSessionManager {
     session.process = {
       write: (data) => child.stdin.write(data),
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
-      resize: input.tty ? () => undefined : undefined,
     };
     this.safeStoreUpdate(
       session.operationId,
@@ -671,7 +670,9 @@ export class ProcessSessionManager {
     const shell = resolveShellCommand(input.command);
     let pty: import("@lydell/node-pty").IPty;
 
-    pty = nodePty.spawn(shell.executable, shell.args, {
+    // Pass cmd.exe its raw /s /c command line. Windows argv escaping changes nested quotes.
+    const args = process.platform === "win32" ? `/d /s /c "${input.command}"` : shell.args;
+    pty = nodePty.spawn(shell.executable, args, {
       cwd: input.cwd,
       env: processEnvironment({
         workspaceId: input.workspaceId,
@@ -685,9 +686,17 @@ export class ProcessSessionManager {
     session.pid = pty.pid;
     session.processStartIdentity = this.safeReadProcessIdentity(pty.pid, session.operationId);
 
+    // On Windows the output worker outlives normal shell exit until kill() disposes it.
+    // Windows PTYs do not support a POSIX signal argument.
+    let disposed = false;
+    const disposeWindowsPty = () => {
+      if (disposed) return;
+      disposed = true;
+      pty.kill();
+    };
     session.process = {
       write: (data) => pty.write(data),
-      kill: (signal) => pty.kill(signal),
+      kill: process.platform === "win32" ? disposeWindowsPty : (signal) => pty.kill(signal),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
     this.safeStoreUpdate(
@@ -697,6 +706,7 @@ export class ProcessSessionManager {
     this.emitLifecycleEvent(session, "started");
     pty.onData((data) => this.append(session, data));
     pty.onExit(({ exitCode, signal }) => {
+      if (process.platform === "win32") disposeWindowsPty();
       this.finish(session, exitCode, signal === 0 ? undefined : String(signal));
     });
   }
