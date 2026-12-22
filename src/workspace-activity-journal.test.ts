@@ -183,6 +183,29 @@ test("journal failures never replace the tool result", async (t) => {
   assert.equal(result, "tool result");
 });
 
+test("a new turn drops history past retention but keeps turns that were still active", async (t) => {
+  const { activity } = await journalFixture(t, ["ws_expired", "ws_active", "ws_new"]);
+  const day = 24 * 60 * 60 * 1_000;
+  const now = Date.now();
+  const at = (days: number) => new Date(now - days * day);
+
+  const record = (turnId: number, days: number) => activity.recordToolCall({
+    turnId, origin: "model", toolName: "read", argumentsJson: "{}", isError: false,
+    startedAt: at(days).toISOString(), completedAt: at(days).toISOString(), durationMs: 0,
+  });
+
+  const expired = activity.openTurn("ws_expired", at(40));
+  const active = activity.openTurn("ws_active", at(40));
+  record(expired.id, 31);
+  record(active.id, 2);
+
+  activity.openTurn("ws_new", at(0));
+
+  assert.equal(activity.currentTurn("ws_expired"), undefined);
+  assert.deepEqual(activity.listToolCalls(expired.id), []);
+  assert.equal(activity.currentTurn("ws_active")?.toolCalls, 1);
+});
+
 async function journalFixture(
   t: TestContext,
   workspaceIds: string[],

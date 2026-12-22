@@ -374,6 +374,35 @@ test("an unborn review baseline survives the first user commit", async (t) => {
   assert.doesNotMatch(review.patch, /reviewed before commit/);
 });
 
+test("opening a workspace drops only review refs past retention", async (t) => {
+  const root = await committedRepository(t);
+  const head = await gitOutput(root, ["rev-parse", "HEAD^{tree}"]);
+  const daysAgo = (days: number) => `${Math.floor(Date.now() / 1_000) - days * 86_400} +0000`;
+
+  const snapshot = async (days: number) => (await execFileAsync("git", ["commit-tree", head, "-m", "snapshot"], {
+    cwd: root,
+    env: { ...process.env, GIT_AUTHOR_DATE: daysAgo(days), GIT_COMMITTER_DATE: daysAgo(days) },
+  })).stdout.trim();
+
+  const expired = await snapshot(31);
+  const recent = await snapshot(1);
+  await git(root, ["update-ref", "refs/devspace/review/ws_expired/open", expired]);
+  await git(root, ["update-ref", `refs/devspace/review/ws_expired/checkpoints/${expired}`, expired]);
+  await git(root, ["update-ref", "refs/devspace/review/ws_recent/open", expired]);
+  await git(root, ["update-ref", "refs/devspace/review/ws_recent/baseline", recent]);
+  await git(root, ["update-ref", "refs/devspace/recovery/ws_expired", expired]);
+
+  await createReviewCheckpointManager().initializeWorkspace({ workspaceId: "ws_new", root });
+
+  assert.deepEqual((await gitOutput(root, ["for-each-ref", "--format=%(refname)", "refs/devspace"])).split("\n"), [
+    "refs/devspace/recovery/ws_expired",
+    "refs/devspace/review/ws_new/baseline",
+    "refs/devspace/review/ws_new/open",
+    "refs/devspace/review/ws_recent/baseline",
+    "refs/devspace/review/ws_recent/open",
+  ]);
+});
+
 async function committedRepository(t: TestContext): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "devspace-review-checkpoints-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));

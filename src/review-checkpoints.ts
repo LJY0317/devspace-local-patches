@@ -58,6 +58,7 @@ export interface ReviewCheckpointManager {
 }
 
 const REVIEW_REF_PREFIX = "refs/devspace/review";
+export const REVIEW_REF_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 export function createReviewCheckpointManager(): ReviewCheckpointManager {
   const states = new Map<string, WorkspaceReviewState>();
@@ -262,6 +263,8 @@ async function initializeWorkspaceState(
     ]);
 
     if (!openCommit && !baselineCommit) {
+      await pruneExpiredReviewRefs(eligibility.gitRoot, [...states.keys(), workspaceId]);
+
       const head = eligibility.hasHead
         ? (await git(eligibility.gitRoot, ["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim()
         : undefined;
@@ -281,6 +284,33 @@ async function initializeWorkspaceState(
     state.diagnostic = error instanceof Error ? error.message : String(error);
   } finally {
     states.set(workspaceId, state);
+  }
+}
+
+/** Drops a workspace's review refs once its newest checkpoint is past retention. */
+async function pruneExpiredReviewRefs(gitRoot: string, activeWorkspaceIds: string[]): Promise<void> {
+  const active = new Set(activeWorkspaceIds.map(safeWorkspaceRefSegment));
+  const cutoff = Date.now() - REVIEW_REF_RETENTION_MS;
+  const workspaces = new Map<string, { refs: string[]; newest: number }>();
+  const listed = (await git(gitRoot, [
+    "for-each-ref",
+    "--format=%(refname)\t%(creatordate:unix)",
+    REVIEW_REF_PREFIX,
+  ])).stdout.trim();
+
+  for (const line of listed ? listed.split("\n") : []) {
+    const [ref = "", seconds = ""] = line.split("\t");
+    const segment = ref.slice(REVIEW_REF_PREFIX.length + 1).split("/")[0] ?? "";
+    const entry = workspaces.get(segment) ?? { refs: [], newest: 0 };
+    entry.refs.push(ref);
+    entry.newest = Math.max(entry.newest, Number(seconds) * 1_000);
+    workspaces.set(segment, entry);
+  }
+
+  for (const [segment, { refs, newest }] of workspaces) {
+    if (active.has(segment) || newest >= cutoff) continue;
+
+    for (const ref of refs) await git(gitRoot, ["update-ref", "-d", ref]);
   }
 }
 

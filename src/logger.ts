@@ -181,6 +181,7 @@ export interface LoggingConfig {
   shellCommands: boolean;
   trustProxy: TrustProxyMode;
   stderr?: boolean;
+  file?: string;
 }
 
 type LogFields = JsonObject;
@@ -215,6 +216,16 @@ export function logEvent(
   };
 
   const line = config.format === "pretty" ? formatPretty(entry) : JSON.stringify(entry);
+
+  if (config.file) {
+    try {
+      appendLogFile(config.file, `${line}\n`);
+
+      return;
+    } catch {
+      // An unwritable log file never changes the operation; fall back to the host's streams.
+    }
+  }
 
   if (config.stderr || level === "error") {
     console.error(line);

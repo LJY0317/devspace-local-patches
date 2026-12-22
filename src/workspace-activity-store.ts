@@ -72,6 +72,8 @@ export interface RecordWorkspaceToolCall {
   durationMs: number;
 }
 
+const TURN_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+
 /**
  * SQLite persistence for workspace turns and the tool calls made in them.
  * A workspace has at most one open turn; a review checkpoint closes it.
@@ -97,6 +99,8 @@ export class WorkspaceActivityStore {
       const existing = this.findOpenTurnRow(workspaceId);
 
       if (existing) return existing;
+
+      this.pruneExpiredTurns(now);
 
       const previous = this.database.db
         .select({ sequence: max(workspaceTurns.sequence) })
@@ -228,6 +232,18 @@ export class WorkspaceActivityStore {
 
   close(): void {
     this.database.close();
+  }
+
+  /** Drops turns with no activity inside the retention window; their tool calls cascade. */
+  private pruneExpiredTurns(now: Date): void {
+    const cutoff = new Date(now.getTime() - TURN_RETENTION_MS).toISOString();
+    this.database.sqlite.prepare(`
+      delete from workspace_turns
+      where started_at < ? and not exists (
+        select 1 from workspace_turn_tool_calls
+        where turn_id = workspace_turns.id and started_at >= ?
+      )
+    `).run(cutoff, cutoff);
   }
 
   /** Keeps the newest `maxTurns` closed turns; their tool calls cascade. */
