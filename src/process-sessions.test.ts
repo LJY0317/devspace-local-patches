@@ -117,6 +117,7 @@ test("input written to an interactive session reaches stdin", async (t) => {
     workspaceId: "workspace-a",
     cwd: process.cwd(),
     command: `${node} -e "process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
+    interactive: true,
     yieldTimeMs: 5,
   });
 
@@ -142,6 +143,7 @@ test("writing input without a yield time waits for the response", async (t) => {
     workspaceId: "workspace-a",
     cwd: process.cwd(),
     command: `${node} -e "process.stdin.once('data', data => setTimeout(() => { console.log('default-input:' + data.toString().trim()); process.exit(0); }, 100))"`,
+    interactive: true,
     yieldTimeMs: 300,
   });
 
@@ -165,6 +167,7 @@ test("input reaches an interactive session that is producing output", async (t) 
     workspaceId: "workspace-a",
     cwd: process.cwd(),
     command: `${node} -e "setInterval(() => console.log('tick'), 10); process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
+    interactive: true,
     yieldTimeMs: 100,
   });
 
@@ -182,6 +185,46 @@ test("input reaches an interactive session that is producing output", async (t) 
 
   assert.equal(noisyInputResult.running, false);
   assert.match(noisyInputResult.output, /input:hello/);
+});
+
+test("a command that reads input ends at once unless input was requested", async (t) => {
+  const manager = createManager(t);
+  const closed = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.stdin.on('data', () => {}).on('end', () => console.log('no input'))"`,
+    yieldTimeMs: 5_000,
+  });
+
+  assert.equal(closed.running, false);
+  assert.match(closed.output, /no input/);
+});
+
+test("a finished command's output can be read again after its response was delivered", async (t) => {
+  const manager = createManager(t);
+  const started = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setTimeout(() => console.log('kept'), 150)"`,
+    yieldTimeMs: 1,
+  });
+  assert.equal(started.running, true);
+  assert.equal(manager.retainedOutput("workspace-a", started.operationId), undefined);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await manager.waitForOperation("workspace-a", started.operationId, 5_000, aborted.signal);
+  assert.equal(manager.status("workspace-a", started.operationId).state, "running");
+
+  await manager.waitForOperation("workspace-a", started.operationId, 5_000);
+  assert.equal(manager.status("workspace-a", started.operationId).state, "exited");
+  const delivered = await manager.write({ workspaceId: "workspace-a", sessionId: started.sessionId! });
+  assert.match(delivered.output, /kept/);
+
+  for (let read = 0; read < 2; read += 1) {
+    assert.match(manager.retainedOutput("workspace-a", started.operationId)?.output ?? "", /kept/);
+  }
+  assert.equal(manager.retainedOutput("workspace-b", started.operationId), undefined);
 });
 
 test("Ctrl-C interrupts a running session", async (t) => {

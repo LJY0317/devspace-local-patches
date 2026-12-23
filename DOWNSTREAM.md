@@ -17,6 +17,12 @@ incident diagnostics, and timer-driven idle lifecycle. Diagnostic evidence is ge
 only on demand or on the corresponding failure path; private logs, authentication state,
 and host-specific incident records are not part of this repository.
 
+Tool results are also changed to cost fewer tokens: text is sent once, without a structured
+copy, and names the current instruction revision so that a long conversation can notice an
+edited instruction file. Search covers the files Git tracks before ignored output. Commands
+start with standard input closed unless `interactive` or `tty` is set, one wait lasts up to
+45 seconds, and `process_status` can wait and return a finished command's output again.
+
 Use [README](README.md) for the downstream installation and Local/Remote setup.
 For an upstream feature overview, see [quickstart](https://devspace.run/docs/quickstart).
 Install the Node.js and pnpm versions declared in `package.json`, then run

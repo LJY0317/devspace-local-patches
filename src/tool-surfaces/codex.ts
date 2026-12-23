@@ -12,6 +12,7 @@ import {
   MAX_PROCESS_YIELD_MS,
   type ProcessOperationStatus,
   type ProcessSnapshot,
+  type TruncatedOutput,
 } from "../process-sessions.js";
 import { pollProcessSession } from "../process-polling.js";
 import { requestTrace } from "../logger.js";
@@ -37,7 +38,7 @@ function uuidString() {
   return z.string().refine((value) => UUID_RE.test(value), "Invalid UUID");
 }
 
-const CODEX_INSTRUCTIONS = `Use ${toolNames.listDirectory} and ${toolNames.searchText} to locate files before reading. For exec_command calls that may change state or outlive one response, set operation_id first; after an uncertain response, check process_status before retrying.`;
+const CODEX_INSTRUCTIONS = `Use ${toolNames.listDirectory} and ${toolNames.searchText} to locate files before reading. For exec_command calls that may change state or outlive one response, set operation_id first; after an uncertain response, check process_status before retrying. Tool calls are limited: wait with the maximum yield_time_ms or wait_ms instead of polling often.`;
 
 export function codexInstructions(): string {
   return CODEX_INSTRUCTIONS;
@@ -109,7 +110,7 @@ function registerCodexExplorationTools(context: ToolRegistrationContext): void {
     toolNames.searchText,
     {
       title: "Search text",
-      description: "Search bounded text recursively in a workspace.",
+      description: "Search bounded text recursively, project files before Git-ignored ones.",
       inputSchema: {
         workspace_id: z.string(),
         query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
@@ -126,6 +127,7 @@ function registerCodexExplorationTools(context: ToolRegistrationContext): void {
         oversized_files_skipped: z.number(),
         has_more: z.boolean(),
         scan_complete: z.boolean(),
+        ignored_files_partial: z.boolean(),
       }),
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
@@ -150,8 +152,8 @@ function registerCodexExplorationTools(context: ToolRegistrationContext): void {
         ? ", truncated"
         : search.scanComplete
           ? ""
-          : ", incomplete scan";
-      const header = `Search in ${search.path}: ${search.matches.length} match(es) across ${search.filesScanned} file(s)${status}`;
+          : ", incomplete scan: some project files were not searched";
+      const header = `Search in ${search.path}: ${search.matches.length} match(es) across ${search.filesScanned} file(s)${status}${search.ignoredFilesPartial ? ", Git-ignored files only partly searched" : ""}`;
       const lines = search.matches.map((match) => `${match.path}:${match.line}: ${match.preview}`);
       const result = lines.length > 0 ? `${header}\n${lines.join("\n")}` : header;
 
@@ -167,6 +169,7 @@ function registerCodexExplorationTools(context: ToolRegistrationContext): void {
           oversized_files_skipped: search.oversizedFilesSkipped,
           has_more: search.hasMore,
           scan_complete: search.scanComplete,
+          ignored_files_partial: search.ignoredFilesPartial,
         },
       };
     },
@@ -290,6 +293,10 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       inputSchema: {
         workspace_id: z.string(),
         cmd: z.string().min(1),
+        interactive: z
+          .boolean()
+          .optional()
+          .describe("Keep stdin open."),
         tty: z
           .boolean()
           .optional()
@@ -319,7 +326,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .min(0)
           .max(MAX_PROCESS_YIELD_MS)
           .optional()
-          .describe("Wait ms (default 10000, maximum 12000)."),
+          .describe("Wait ms (default 10000, maximum 45000; use the maximum for long commands)."),
         max_output_tokens: z
           .number()
           .int()
@@ -333,6 +340,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     async ({
       workspace_id,
       cmd,
+      interactive,
       tty,
       columns,
       rows,
@@ -374,6 +382,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             operationId: operation_id,
             requestId: trace?.requestId,
             rpcId: trace?.rpcId,
+            interactive,
             tty,
             columns,
             rows,
@@ -418,7 +427,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .min(0)
           .max(MAX_PROCESS_YIELD_MS)
           .optional()
-          .describe("Wait ms (maximum 12000); omit to coalesce."),
+          .describe("Wait ms (maximum 45000); omit to coalesce."),
         max_output_tokens: z
           .number()
           .int()
@@ -473,15 +482,18 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     "process_status",
     {
       title: "Process status",
-      description: "Query operation_id without starting or stopping it.",
+      description: "Query or wait for operation_id without starting or stopping it; include_output rereads a finished command's output.",
       inputSchema: {
         workspace_id: z.string(),
         operation_id: uuidString(),
+        wait_ms: z.number().int().min(0).max(MAX_PROCESS_YIELD_MS).optional(),
+        include_output: z.boolean().optional(),
+        max_output_tokens: z.number().int().positive().max(100_000).optional(),
       },
       outputSchema: processStatusOutputSchema(),
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, operation_id }) => {
+    async ({ workspace_id, operation_id, wait_ms, include_output, max_output_tokens }, extra) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const status = await runLoggedToolOperation(
@@ -490,10 +502,13 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         startedAt,
         async () => {
           await workspaces.getWorkspace(workspaceId);
+          if (wait_ms) await processSessions.waitForOperation(workspaceId, operation_id, wait_ms, extra.signal);
           return processSessions.status(workspaceId, operation_id);
         },
       );
-      return processStatusToolResponse(status);
+      return processStatusToolResponse(status, include_output
+        ? { output: processSessions.retainedOutput(workspaceId, operation_id, max_output_tokens) }
+        : undefined);
     },
   );
 
@@ -528,7 +543,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         const { result: _message, ...safe } = processStatusToolResponse(status).structuredContent;
         return safe;
       });
-      const result = `Registry inventory: ${processes.length} workspace records; ${page.capacity.unresolvedCount}/${page.capacity.unresolvedLimit} unresolved, ${page.capacity.terminalCount}/${page.capacity.terminalLimit} recent terminal. This does not prove any saved PID is still alive.`;
+      const result = `Registry inventory: ${processes.length} workspace records; ${page.capacity.unresolvedCount}/${page.capacity.unresolvedLimit} unresolved, ${page.capacity.terminalCount}/${page.capacity.terminalLimit} recent terminal. This does not prove any saved PID is still alive.${processes.map(process => `\n${JSON.stringify(process)}`).join("")}${page.nextAfterSessionId === null ? "" : `\nMore: after_session_id=${page.nextAfterSessionId}`}`;
       return { content: [textBlock(result)], structuredContent: { result, observation: page.observation,
         capacity: { unresolved_count: page.capacity.unresolvedCount, terminal_count: page.capacity.terminalCount,
           unresolved_limit: page.capacity.unresolvedLimit, terminal_limit: page.capacity.terminalLimit },
@@ -552,14 +567,22 @@ function processStatusOutputSchema(): z.ZodRawShape {
     ended_at: z.string().optional(),
     exit_code: z.number().optional(),
     signal: z.string().optional(),
+    output: z.string().optional(),
+    output_truncated: z.boolean().optional(),
   })!;
 }
 
-function processStatusToolResponse(status: ProcessOperationStatus) {
+function processStatusToolResponse(status: ProcessOperationStatus, requested?: { output?: TruncatedOutput }) {
+  const running = status.state === "running" || status.state === "starting";
+  const ending = running ? "" : status.signal ? ` signal=${status.signal}.` : ` exit_code=${status.exitCode ?? "unknown"}.`;
+  const retained = requested === undefined ? ""
+    : running ? "\nOutput is returned here once the command ends; until then use write_stdin."
+      : requested.output === undefined ? "\nOutput is no longer held by this server."
+        : `\nOutput:\n${requested.output.output}`;
   const io = status.ioAvailable
     ? ` Session I/O is available; continue with write_stdin using session_id ${status.sessionId}.`
-    : " Session I/O is not available from this server instance; this status does not represent a recovered stdin/stdout session.";
-  const result = `Operation ${status.operationId}: state=${status.state}, liveness=${status.liveness}, io_available=${status.ioAvailable}.${io}`;
+    : " No unread output or open input is available from this server.";
+  const result = `Operation ${status.operationId}: state=${status.state}, liveness=${status.liveness}, io_available=${status.ioAvailable}.${ending}${io}${retained}`;
   return {
     content: [textBlock(result)],
     structuredContent: {
@@ -577,6 +600,8 @@ function processStatusToolResponse(status: ProcessOperationStatus) {
       ended_at: status.endedAt,
       exit_code: status.exitCode,
       signal: status.signal,
+      output: requested?.output?.output,
+      output_truncated: requested?.output?.truncated,
     },
   };
 }

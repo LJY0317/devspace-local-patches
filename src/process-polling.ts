@@ -37,7 +37,7 @@ function isInteractivePoll(input: WriteStdinInput): boolean {
 
 /**
  * Coalesce quiet process polling only when the MCP caller supplied a progress
- * token. Each individual process wait remains below the host-facing 12 second
+ * token. Each individual process wait remains below the host-facing
  * ceiling; progress notifications keep a modern MCP response active between
  * waits. Explicit yield windows and interactive writes preserve the upstream
  * one-shot behavior exactly.

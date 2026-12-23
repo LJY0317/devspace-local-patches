@@ -20,10 +20,13 @@ import {
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
-export const MAX_PROCESS_YIELD_MS = 12_000;
+export const MAX_PROCESS_YIELD_MS = 45_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 export const DEFAULT_COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
+/** Kept apart from the delivery buffer so a lost response can be read again. */
+const RETAINED_OUTPUT_CHARACTERS = 128_000;
+const MAX_COMPLETED_SESSIONS = 200;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;
@@ -50,6 +53,8 @@ export interface StartCommandInput {
   operationId?: string;
   requestId?: string;
   rpcId?: string;
+  /** Keep standard input open. Without it (or tty) a command that reads input sees end of file. */
+  interactive?: boolean;
   tty?: boolean;
   columns?: number;
   rows?: number;
@@ -117,6 +122,7 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  retained: HeadTailBuffer;
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -274,6 +280,15 @@ export class HeadTailBuffer {
   }
 
   drain(maxCharacters: number): TruncatedOutput {
+    const result = this.peek(maxCharacters);
+    this.head = "";
+    this.tail = "";
+    this.totalCharacters = 0;
+
+    return result;
+  }
+
+  peek(maxCharacters: number): TruncatedOutput {
     if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
       throw new Error("Output limit must be a positive integer.");
     }
@@ -287,15 +302,11 @@ export class HeadTailBuffer {
     const output = truncateOutput(retained, maxCharacters);
     const truncated = omittedByBuffer > 0 || output.truncated;
 
-    this.head = "";
-    this.tail = "";
-    this.totalCharacters = 0;
-
     return { output: output.output, truncated };
   }
 }
 
-interface TruncatedOutput {
+export interface TruncatedOutput {
   output: string;
   truncated: boolean;
 }
@@ -420,11 +431,7 @@ export class ProcessSessionManager {
     const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_PROCESS_YIELD_MS);
     await this.waitForExit(session, yieldTimeMs);
 
-    const snapshot = this.consume(session, input.maxOutputTokens);
-
-    if (!session.running) this.removeSession(session.id);
-
-    return snapshot;
+    return this.consume(session, input.maxOutputTokens);
   }
 
   async write(input: WriteStdinInput): Promise<ProcessSnapshot> {
@@ -461,11 +468,7 @@ export class ProcessSessionManager {
       await this.waitForExit(session, yieldTimeMs);
     }
 
-    const snapshot = this.consume(session, input.maxOutputTokens);
-
-    if (!session.running) this.removeSession(session.id);
-
-    return snapshot;
+    return this.consume(session, input.maxOutputTokens);
   }
 
   terminate(workspaceId: string, sessionId: number): void {
@@ -489,7 +492,7 @@ export class ProcessSessionManager {
         processStartIdentity: session.processStartIdentity,
         state: session.running ? "running" : session.signal ? "signaled" : "exited",
         liveness: session.running ? "alive" : "not_running",
-        ioAvailable: true,
+        ioAvailable: session.running || session.buffer.hasOutput(),
         startedAt: new Date(session.startedAt).toISOString(),
         updatedAt: new Date(session.endedAt ?? Date.now()).toISOString(),
         endedAt: session.endedAt === undefined ? undefined : new Date(session.endedAt).toISOString(),
@@ -514,6 +517,29 @@ export class ProcessSessionManager {
     const refreshed = this.operationStore?.get(operationId) ?? record;
     if (isTerminalOperationState(refreshed.state)) liveness = "not_running";
     return statusFromRecord(refreshed, liveness, false);
+  }
+
+  /** Wait for an operation of this server to end. An aborted wait leaves the command running. */
+  async waitForOperation(workspaceId: string, operationId: string, waitMs: number, signal?: AbortSignal): Promise<void> {
+    const session = this.sessionsByOperation.get(operationId);
+    if (!session || session.workspaceId !== workspaceId || !session.running || signal?.aborted) return;
+    let onAbort = (): void => undefined;
+    const aborted = new Promise<void>((resolve) => { onAbort = resolve; });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([aborted, this.waitForExit(session, boundedInteger(waitMs, 0, MAX_PROCESS_YIELD_MS))]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** Output of a finished command, without consuming it; undefined once this server no longer holds it. */
+  retainedOutput(workspaceId: string, operationId: string, maxOutputTokens?: number): TruncatedOutput | undefined {
+    const session = this.sessionsByOperation.get(operationId);
+    if (!session || session.workspaceId !== workspaceId || session.running) return undefined;
+    const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
+
+    return session.retained.peek(Math.max(256, limit * 4));
   }
 
   /** Read-only stored inventory; the process PID is never probed by listing. */
@@ -591,6 +617,7 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      retained: new HeadTailBuffer(RETAINED_OUTPUT_CHARACTERS),
       running: true,
       exitPromise,
       resolveExit,
@@ -647,8 +674,17 @@ export class ProcessSessionManager {
     session.pid = child.pid;
     session.processStartIdentity = this.safeReadProcessIdentity(child.pid, session.operationId);
 
+    // A command may close its input before a write arrives; that is not a server failure.
+    child.stdin.on("error", () => undefined);
+    if (!input.interactive) child.stdin.end();
+
     session.process = {
-      write: (data) => child.stdin.write(data),
+      write: (data) => {
+        if (!input.interactive) {
+          throw new Error("This command was started without input. Start it with interactive=true or tty=true to send any.");
+        }
+        child.stdin.write(data);
+      },
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
     };
     this.safeStoreUpdate(
@@ -728,10 +764,15 @@ export class ProcessSessionManager {
       this.completedSessionTtlMs,
     );
     session.cleanupTimer.unref();
+    const completed = [...this.sessions.values()].filter((candidate) => !candidate.running);
+    for (const oldest of completed.slice(0, Math.max(0, completed.length - MAX_COMPLETED_SESSIONS))) {
+      this.removeSession(oldest.id);
+    }
   }
 
   private append(session: ProcessSession, output: string): void {
     session.buffer.append(output);
+    session.retained.append(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {

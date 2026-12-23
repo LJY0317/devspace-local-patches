@@ -1,7 +1,7 @@
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import { isObjectValue, isJsonString, isJsonNumber, optionalFields } from "./json-value.js";
 import type { WireInput, JsonObject } from "./json-value.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import type { Server as HttpServer } from "node:http";
@@ -87,6 +87,7 @@ import {
   textBlock,
   workspaceAppDescriptorMeta,
 } from "./tool-surfaces/shared.js";
+import { withModelResponses } from "./tool-surfaces/model-response.js";
 import {
   WORKSPACE_APP_URI,
   toolNames,
@@ -171,7 +172,7 @@ function serverInstructions(
     : "";
 
   const agents = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in available_agents_files, use ${toolNames.read} to inspect that instruction file and follow it. `;
-  const common = `Call ${toolNames.openWorkspace} once per project or worktree and reuse its workspace_id. Use ${toolNames.readMany} for 2-20 already-known independent files; use ${toolNames.read} when one result determines what to inspect next.`;
+  const common = `Call ${toolNames.openWorkspace} once per project or worktree and reuse its workspace_id. Use ${toolNames.readMany} for 2-20 already-known independent files; use ${toolNames.read} when one result determines what to inspect next. If the instruction_revision in a result differs from the one ${toolNames.openWorkspace} returned, call ${toolNames.openWorkspace} again and reread nested instruction files you follow before continuing.`;
   const surfaceNote = toolSurface.instructions({ agents, skills }).trim();
 
   return `${common}${surfaceNote ? ` ${surfaceNote}` : ""}${artifactInstruction}${showChangesInstruction}`;
@@ -461,9 +462,10 @@ function registerMcpSurface(
   codeModeExecutions?: CodeModeExecutions,
   workspaceActivityJournal?: WorkspaceActivityJournal,
 ): void {
+  const modelTarget = withModelResponses(server, (workspaceId) => workspaces.currentInstructionRevision(workspaceId));
   const registrationTarget = trackToolActivity || workspaceActivityJournal
-    ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
-    : server;
+    ? withObservedToolHandlers(modelTarget, { trackToolActivity, workspaceActivityJournal })
+    : modelTarget;
 
   const internalTarget = codeModeRegistry?.registrationTarget ?? registrationTarget;
 
@@ -513,7 +515,7 @@ function registerMcpSurface(
         mode: z
           .enum(["checkout", "worktree"])
           .optional(),
-        known_instruction_revision: z.string().regex(/^[a-f0-9]{64}$/).optional()
+        known_instruction_revision: z.string().regex(/^[a-f0-9]{12,64}$/).optional()
           .describe("Pass the previous instruction_revision only while its instructions are in context. Changes return fresh instructions."),
         base_ref: z
           .string()
@@ -613,24 +615,26 @@ function registerMcpSurface(
         path: formatAgentsPath(file.path, workspace.root),
       }));
 
-      const instructionRevision = createHash("sha256")
-        .update(JSON.stringify([workspace.root, cardAgentsFiles, cardAvailableAgentsFiles, preloadedSubagentInstructions]))
-        .digest("hex");
+      const instructionRevision = await workspaces.recordInstructionRevision(
+        workspace,
+        agentsFiles,
+        availableAgentsFiles,
+        JSON.stringify([preloadedSubagentInstructions, cardSkills, cardAgents]),
+      );
       const instructionsUnchanged = instructionRevision === known_instruction_revision;
-      const includeBootstrapContext = initialContext || (known_instruction_revision !== undefined && !instructionsUnchanged);
+      const includeBootstrapContext = !instructionsUnchanged && (initialContext || known_instruction_revision !== undefined);
       const visibleSkills = includeBootstrapContext ? cardSkills : [];
       const visibleAgentProviders = includeBootstrapContext ? cardAgentProviders : [];
       const visibleAgents = includeBootstrapContext ? cardAgents : [];
-      const loadedAgentsFiles = includeBootstrapContext && !instructionsUnchanged ? cardAgentsFiles : [];
-      const availableAgentsFileOutputs = includeBootstrapContext && !instructionsUnchanged ? cardAvailableAgentsFiles : [];
+      const loadedAgentsFiles = includeBootstrapContext ? cardAgentsFiles : [];
+      const availableAgentsFileOutputs = includeBootstrapContext ? cardAvailableAgentsFiles : [];
 
       const cardInstruction = config.skillsEnabled
         ? "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
         : "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file.";
 
-      const workspaceInstruction = workspaceReused && !includeBootstrapContext
+      const workspaceInstruction = !includeBootstrapContext
         ? [
-            `Workspace already open as ${workspace.id}.`,
             "Continue with this workspace_id.",
             "Keep following the project instructions, nested instruction files, skills, agent profiles, and diagnostics already provided for this workspace.",
           ].join("\n\n")
@@ -638,7 +642,7 @@ function registerMcpSurface(
           ? "Use this workspace_id for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
           : cardInstruction;
 
-      const instruction = preloadedSubagentInstructions && includeBootstrapContext && !instructionsUnchanged
+      const instruction = preloadedSubagentInstructions && includeBootstrapContext
         ? [
             workspaceInstruction,
             "Subagent workflow instructions:",

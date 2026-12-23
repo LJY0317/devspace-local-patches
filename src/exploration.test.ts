@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +56,13 @@ async function setupCodexClient(t: test.TestContext) {
   return { root, project, client, workspaceId };
 }
 
+/** What the host shows the model: text only, without a structured second copy. */
+function modelText(response: object): string {
+  const { content, structuredContent } = response as { content: Array<{ text?: string }>; structuredContent?: object };
+  assert.equal(structuredContent, undefined);
+  return content.map((item) => item.text ?? "").join("\n");
+}
+
 test("Codex list_directory and search_text expose readOnly and idempotent annotations", async (t) => {
   const { client } = await setupCodexClient(t);
   const listed = await client.listTools();
@@ -84,30 +92,13 @@ test("list_directory lists sorted bounded entries, reports truncation, and rejec
     name: "list_directory",
     arguments: { workspace_id: workspaceId, limit: 2 },
   });
-  const limitedData = limited.structuredContent as {
-    path: string;
-    entries: Array<{ name: string; kind: string }>;
-    has_more: boolean;
-  };
-  assert.equal(limitedData.path, ".");
-  assert.deepEqual(limitedData.entries, [
-    { name: "a.txt", kind: "file" },
-    { name: "b.txt", kind: "file" },
-  ]);
-  assert.equal(limitedData.has_more, true);
+  assert.match(modelText(limited), /^Directory \. \(2 entries, truncated\)\na\.txt\nb\.txt\n\[instruction_revision [a-f0-9]{12}\]$/);
 
   const nested = await client.callTool({
     name: "list_directory",
     arguments: { workspace_id: workspaceId, path: "src" },
   });
-  const nestedData = nested.structuredContent as {
-    path: string;
-    entries: Array<{ name: string; kind: string }>;
-    has_more: boolean;
-  };
-  assert.equal(nestedData.path, "src");
-  assert.deepEqual(nestedData.entries, [{ name: "index.ts", kind: "file" }]);
-  assert.equal(nestedData.has_more, false);
+  assert.match(modelText(nested), /^Directory src \(1 entries\)\nindex\.ts\n/);
 
   const escaped = await client.callTool({
     name: "list_directory",
@@ -134,21 +125,7 @@ test("search_text matches with case sensitivity, skips vendor/binary/symlinks, a
       case_sensitive: true,
     },
   });
-  const sensitiveData = sensitive.structuredContent as {
-    path: string;
-    matches: Array<{ path: string; line: number; preview: string }>;
-    files_scanned: number;
-    binary_files_skipped: number;
-    has_more: boolean;
-    scan_complete: boolean;
-  };
-  assert.equal(sensitiveData.path, ".");
-  assert.deepEqual(sensitiveData.matches, [
-    { path: "src/one.ts", line: 1, preview: "const Needle = 1;" },
-  ]);
-  assert.equal(sensitiveData.binary_files_skipped, 1);
-  assert.equal(sensitiveData.has_more, false);
-  assert.equal(sensitiveData.scan_complete, true);
+  assert.match(modelText(sensitive), /^Search in \.: 1 match\(es\) across 3 file\(s\)\nsrc\/one\.ts:1: const Needle = 1;\n\[/);
 
   const bounded = await client.callTool({
     name: "search_text",
@@ -160,19 +137,50 @@ test("search_text matches with case sensitivity, skips vendor/binary/symlinks, a
       max_results: 2,
     },
   });
-  const boundedData = bounded.structuredContent as {
-    path: string;
-    matches: Array<{ path: string; line: number; preview: string }>;
-    has_more: boolean;
-    scan_complete: boolean;
-  };
-  assert.equal(boundedData.path, "src");
-  assert.equal(boundedData.matches.length, 2);
-  assert.equal(boundedData.has_more, true);
-  assert.equal(boundedData.scan_complete, false);
+  assert.match(modelText(bounded), /^Search in src: 2 match\(es\) .*truncated/);
 });
 
-test("read_many returns structured per-file results, classifies errors, and enforces byte and line budgets up to 20 files", async (t) => {
+test("search_text covers project files before ignored output uses up the budget", async (t) => {
+  const { project, client, workspaceId } = await setupCodexClient(t);
+  execFileSync("git", ["init", "-q"], { cwd: project });
+  await mkdir(join(project, "cache"));
+  await mkdir(join(project, "src"));
+  await writeFile(join(project, ".gitignore"), "cache/\n");
+  const filler = `${"x".repeat(1023)}\n`.repeat(1900);
+  for (let index = 0; index < 20; index += 1) await writeFile(join(project, "cache", `${index}.txt`), filler);
+  await writeFile(join(project, "src", "deep.ts"), "Needle\n");
+
+  const found = modelText(await client.callTool({
+    name: "search_text",
+    arguments: { workspace_id: workspaceId, query: "Needle" },
+  }));
+  assert.match(found, /1 match\(es\).*Git-ignored files only partly searched\nsrc\/deep\.ts:1: Needle/);
+  assert.doesNotMatch(found, /incomplete scan/);
+});
+
+test("later results show that root or nested instructions changed", async (t) => {
+  const { project, client } = await setupCodexClient(t);
+  await mkdir(join(project, "nested"));
+  await writeFile(join(project, "AGENTS.md"), "root v1\n");
+  await writeFile(join(project, "nested", "AGENTS.md"), "nested v1\n");
+  const open = async () => (await client.callTool({ name: "open_workspace", arguments: { path: project } }))
+    .structuredContent as { workspace_id: string; instruction_revision: string };
+  const opened = await open();
+  const current = async () => /\[instruction_revision ([a-f0-9]{12})\]$/.exec(modelText(await client.callTool({
+    name: "list_directory",
+    arguments: { workspace_id: opened.workspace_id },
+  })))?.[1];
+
+  assert.equal(await current(), opened.instruction_revision);
+  await writeFile(join(project, "nested", "AGENTS.md"), "nested v2\n");
+  const nested = await current();
+  assert.notEqual(nested, opened.instruction_revision);
+  await writeFile(join(project, "AGENTS.md"), "root v2\n");
+  assert.notEqual(await current(), nested);
+  assert.equal((await open()).instruction_revision, await current());
+});
+
+test("read_many reports every file separately, classifies errors, and enforces byte and line budgets up to 20 files", async (t) => {
   const { project, client, workspaceId } = await setupCodexClient(t);
   await writeFile(join(project, "one.txt"), "alpha\nbeta\n");
   await writeFile(join(project, "two.txt"), "gamma\n");
@@ -190,19 +198,8 @@ test("read_many returns structured per-file results, classifies errors, and enfo
     },
   });
 
-  const data = response.structuredContent as {
-    result: string;
-    files: Array<{ path: string; status: string; content: string; error?: { code: string; message: string } }>;
-    bytes_returned: number;
-    budget_exhausted: boolean;
-  };
-  assert.equal(data.files.length, 3);
-  assert.equal(data.files[0]?.status, "error");
-  assert.equal(data.files[0]?.error?.code, "not_found");
-  assert.equal(data.files[1]?.status, "ok");
-  assert.match(data.files[1]?.content ?? "", /alpha/);
-  assert.equal(data.files[2]?.status, "skipped");
-  assert.equal(data.files[2]?.error?.code, "batch_budget_exhausted");
-  assert.equal(data.budget_exhausted, true);
-  assert.ok(data.bytes_returned > 0);
+  const text = modelText(response);
+  assert.match(text, /===== missing\.txt =====\nERROR: /);
+  assert.match(text, /===== one\.txt =====\nalpha/);
+  assert.match(text, /===== two\.txt =====\nERROR: Batch budget exhausted/);
 });

@@ -1,6 +1,6 @@
 import { isJsonString } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
 import { Result, type Result as BetterResult } from "better-result";
 import type {
@@ -113,6 +113,10 @@ const MAX_CACHED_WORKSPACES = 32;
 
 export class WorkspaceRegistry {
   private readonly workspaces = new Map<string, Workspace>();
+  private readonly instructionSources = new Map<string, {
+    available: readonly AvailableAgentsFile[];
+    extra?: string;
+  }>();
   private readonly pendingCheckoutOpens = new Map<string, Promise<WorkspaceContext>>();
   private readonly pendingRestores = new Map<
     string,
@@ -282,6 +286,35 @@ export class WorkspaceRegistry {
       workspaceReused: true,
       includeBootstrapContext: true,
     };
+  }
+
+  /**
+   * One short value for the text of every instruction file known for this folder.
+   * The nested file list comes from open_workspace, so later checks need no folder walk.
+   */
+  async recordInstructionRevision(
+    workspace: Pick<Workspace, "root">,
+    loaded: readonly LoadedAgentsFile[],
+    available: readonly AvailableAgentsFile[],
+    extra?: string,
+  ): Promise<string> {
+    this.instructionSources.delete(workspace.root);
+    this.instructionSources.set(workspace.root, { available, extra });
+    if (this.instructionSources.size > MAX_CACHED_WORKSPACES) {
+      this.instructionSources.delete([...this.instructionSources.keys()][0]!);
+    }
+
+    return instructionRevision(workspace.root, loaded, available, extra);
+  }
+
+  /** The revision that open_workspace would report now. */
+  async currentInstructionRevision(workspaceId: string): Promise<string> {
+    const { root } = await this.getWorkspace(workspaceId);
+    const loaded = await this.loadInitialAgentsFiles(root);
+    const known = this.instructionSources.get(root);
+    if (known) return instructionRevision(root, loaded, known.available, known.extra);
+
+    return this.recordInstructionRevision({ root }, loaded, await this.findAvailableAgentsFiles(root, loaded));
   }
 
   async getWorkspace(workspaceId: string): Promise<Workspace> {
@@ -735,6 +768,23 @@ export class WorkspaceRegistry {
 
     return discovered.sort((a, b) => a.path.localeCompare(b.path));
   }
+}
+
+async function instructionRevision(
+  root: string,
+  loaded: readonly LoadedAgentsFile[],
+  available: readonly AvailableAgentsFile[],
+  extra?: string,
+): Promise<string> {
+  const nested = await Promise.all(available.map(async ({ path }) => [
+    path,
+    await readFile(path, "utf8").catch(() => null),
+  ]));
+
+  return createHash("sha256")
+    .update(JSON.stringify([root, loaded.map(({ path, content }) => [path, content]), nested, extra]))
+    .digest("hex")
+    .slice(0, 12);
 }
 
 function unavailableWorkspaceError(workspaceId: string): Error {

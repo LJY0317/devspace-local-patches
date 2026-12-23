@@ -289,7 +289,7 @@ test("model-facing tool schemas use snake_case recursively", async (t) => {
   }
 });
 
-test("Codex process tools bound model-facing yield windows to 12 seconds", async (t) => {
+test("Codex process tools bound model-facing waits to 45 seconds", async (t) => {
   const context = await fixture(t, { surface: "codex", uiEnabled: false });
   const tools = await context.client.listTools();
 
@@ -302,8 +302,8 @@ test("Codex process tools bound model-facing yield windows to 12 seconds", async
       description?: string;
     } | undefined;
 
-    assert.equal(yieldSchema?.maximum, 12_000);
-    assert.match(yieldSchema?.description ?? "", /maximum 12000/i);
+    assert.equal(yieldSchema?.maximum, 45_000);
+    assert.match(yieldSchema?.description ?? "", /maximum 45000/i);
   }
 });
 
@@ -331,17 +331,16 @@ test("Claude edit and bash tools accept snake_case runtime inputs", async (t) =>
   assert.equal(edited.isError, undefined);
   assert.equal(await readFile(join(context.project, "note.txt"), "utf8"), "after\n");
 
-  const shell = structuredContent(await context.client.callTool({
+  const shell = await context.client.callTool({
     name: "bash",
     arguments: {
       workspace_id: workspaceId,
       command: "pwd",
       working_directory: "nested",
     },
-  }));
+  });
 
-  // SAFETY: The surrounding checks or construction already match this type.
-  assert.match(shell.result as string, /nested/i);
+  assert.match(JSON.stringify(shell.content), /nested/i);
 });
 
 test("read rejects a symlink that leaves the workspace", async (t) => {
@@ -681,7 +680,7 @@ test("open_workspace refreshes changed instructions even in a reused conversatio
   const file = join(project, "AGENTS.md");
   await writeFile(file, "First instruction");
   const first = structuredContent(await callOpen(client, project, "revision"));
-  assert.match(String(first.instruction_revision), /^[a-f0-9]{64}$/);
+  assert.match(String(first.instruction_revision), /^[a-f0-9]{12}$/);
   const reopen = async () => structuredContent(await client.callTool({
     name: "open_workspace",
     arguments: { path: project, known_instruction_revision: first.instruction_revision },
@@ -1411,11 +1410,10 @@ test("modern write_stdin coalesces quiet polling with progress heartbeats", asyn
     },
   );
   const startBody = await started.json() as {
-    result?: { structuredContent?: { session_id?: number; running?: boolean } };
+    result?: { content?: Array<{ text?: string }> };
   };
-  const sessionId = startBody.result?.structuredContent?.session_id;
-  assert.equal(typeof sessionId, "number");
-  assert.equal(startBody.result?.structuredContent?.running, true);
+  const sessionId = Number(/Process running with session ID (\d+)/.exec(startBody.result?.content?.[0]?.text ?? "")?.[1]);
+  assert.ok(Number.isInteger(sessionId));
 
   const polled = await postModernMcp(
     localBaseUrl,
@@ -1439,12 +1437,12 @@ test("modern write_stdin coalesces quiet polling with progress heartbeats", asyn
     .map((line) => JSON.parse(line.slice(6)) as {
       method?: string;
       params?: { progressToken?: string | number };
-      result?: { structuredContent?: { running?: boolean } };
+      result?: { content?: Array<{ text?: string }> };
     });
   const progress = messages.filter(({ method }) => method === "notifications/progress");
   assert.ok(progress.length >= 1);
   assert.ok(progress.every(({ params }) => params?.progressToken === "quiet-process-progress"));
-  assert.equal(messages.at(-1)?.result?.structuredContent?.running, false);
+  assert.match(messages.at(-1)?.result?.content?.[0]?.text ?? "", /Process exited with code 0/);
 });
 
 interface ServerFixture {
