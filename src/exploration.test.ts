@@ -17,7 +17,10 @@ async function setupCodexClient(t: test.TestContext) {
   await mkdir(project, { recursive: true });
 
   const config = {
-    ...loadConfig({}),
+    ...loadConfig({
+      DEVSPACE_CONFIG_DIR: join(root, "config"),
+      DEVSPACE_OAUTH_OWNER_TOKEN: "test-owner-token-that-is-long-enough",
+    }),
     allowedRoots: [root],
     uiEnabled: false,
     artifactsEnabled: false,
