@@ -8,5 +8,5 @@ releases/
 
 # Maintainer-only instructions and local incident helpers.
 /AGENTS.md
-/LOCAL_PATCHES.md
+/STATE.md
 /local/
